@@ -440,7 +440,7 @@ export async function chatWithAI(
       district,
       filters,
     },
-    { timeout: 60000 } // 60s timeout to allow Microsoft Fabric + local Ollama inference
+    { timeout: 60000 } // 60s timeout to allow Microsoft Fabric query execution + OpenAI GPT-6 Luna inference
   );
   const raw = res.data || {};
   return {
@@ -532,7 +532,8 @@ export interface OperationalStatus {
     status: string;
     active_provider: string;
     provider_reason: string;
-    ollama_available: boolean;
+    openai_configured?: boolean;
+    model?: string;
     avg_latency_ms: number;
   };
   data_freshness: {

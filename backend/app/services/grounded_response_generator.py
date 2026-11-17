@@ -1,15 +1,14 @@
 """Grounded Natural-Language Response Generation.
 
-Combines verified Microsoft Fabric Lakehouse query results with local Qwen3:4b LLM.
+Combines verified Microsoft Fabric Lakehouse query results with OpenAI GPT-6 Luna.
 Strictly grounds every numerical assertion on actual returned records.
-Provides deterministic, zero-hallucination fallback if Ollama is unavailable
-or when running in cloud production environments without local Ollama daemon.
+Provides deterministic, zero-hallucination factual presentation if OpenAI service
+is unconfigured or temporarily encounters an API error, ensuring 100% verified accuracy.
 """
 
 from datetime import date
 import time
 from typing import Any, Dict, List, Optional, Tuple
-import httpx
 import structlog
 
 from app.config import get_settings
@@ -19,25 +18,12 @@ from app.services.openai_provider import openai_provider
 log = structlog.get_logger()
 
 
-def _is_local_url(url: Optional[str]) -> bool:
-    """Check if the given URL targets localhost, 127.0.0.1, or loopback."""
-    if not url:
-        return True
-    u = url.strip().lower()
-    return any(host in u for host in ("localhost", "127.0.0.1", "0.0.0.0", "[::1]", "::1"))
-
-
 class GroundedResponseGenerator:
-    """Generates strictly verified, factual answers from Fabric query results."""
-
-    _health_cache: Optional[Dict[str, Any]] = None
-    _health_cache_ts: float = 0.0
-    HEALTH_CACHE_TTL_SECONDS: float = 60.0
+    """Generates strictly verified, factual answers from Fabric query results using GPT-6 Luna."""
 
     def __init__(self) -> None:
         self.settings = get_settings()
-        self.base_url = self.settings.ollama_base_url
-        self.model = self.settings.ollama_model
+        self.model = self.settings.openai_model
 
     @staticmethod
     def _clean_source_label(raw_source: str) -> str:
@@ -71,104 +57,22 @@ class GroundedResponseGenerator:
             return "Everyone may begin to experience health effects; sensitive groups should avoid heavy outdoor exertion."
         return "Air quality conditions are monitored continuously across Tamil Nadu."
 
-    async def check_ollama_health(self, force: bool = False) -> Dict[str, Any]:
-        """Perform a lightweight health check against Ollama with 60s caching."""
-        now = time.time()
-        if not force and GroundedResponseGenerator._health_cache is not None:
-            if (now - GroundedResponseGenerator._health_cache_ts) < self.HEALTH_CACHE_TTL_SECONDS:
-                return GroundedResponseGenerator._health_cache
-
-        is_production = self.settings.app_env.lower() in ("production", "staging")
-        if is_production and _is_local_url(self.base_url):
-            result = {
-                "status": "bypassed_in_production",
-                "available": False,
-                "model": self.model,
-                "model_available": False,
-                "available_models": [],
-                "reason": "Localhost Ollama bypassed in cloud production deployment",
-                "latency_ms": 0.0,
-            }
-            GroundedResponseGenerator._health_cache = result
-            GroundedResponseGenerator._health_cache_ts = now
-            return result
-
-        url = f"{self.base_url}/api/tags"
-        start_time = time.perf_counter()
-        connect_timeout = getattr(self.settings, "ollama_connect_timeout", 2.0)
-        try:
-            timeout_cfg = httpx.Timeout(connect_timeout + 1.0, connect=connect_timeout)
-            async with httpx.AsyncClient(timeout=timeout_cfg) as client:
-                resp = await client.get(url)
-                resp.raise_for_status()
-                data = resp.json()
-                models = [m.get("name") for m in data.get("models", [])]
-                latency_ms = round((time.perf_counter() - start_time) * 1000, 1)
-                is_model_present = any(self.model in m for m in models)
-                result = {
-                    "status": "healthy" if is_model_present else "model_missing",
-                    "available": True,
-                    "model": self.model,
-                    "model_available": is_model_present,
-                    "available_models": models,
-                    "latency_ms": latency_ms,
-                }
-        except Exception as exc:
-            latency_ms = round((time.perf_counter() - start_time) * 1000, 1)
-            result = {
-                "status": "unavailable",
-                "available": False,
-                "model": self.model,
-                "model_available": False,
-                "available_models": [],
-                "error_type": type(exc).__name__,
-                "error": str(exc),
-                "latency_ms": latency_ms,
-            }
-
-        GroundedResponseGenerator._health_cache = result
-        GroundedResponseGenerator._health_cache_ts = now
-        return result
-
     async def resolve_ai_provider(self) -> Tuple[str, str]:
-        """Determine whether to use OpenAI GPT-6 Luna, Ollama LLM, or deterministic fallback engine.
+        """Determine whether to use OpenAI GPT-6 Luna or deterministic fallback engine.
 
         Returns:
             (provider_type, reason_string)
-            where provider_type is 'openai', 'ollama', or 'deterministic'
+            where provider_type is 'openai' or 'deterministic'
         """
-        configured = (self.settings.ai_provider or "auto").strip().lower()
+        configured = (self.settings.ai_provider or "openai").strip().lower()
 
         if configured == "deterministic":
             return "deterministic", "ai_provider_explicitly_configured_deterministic"
 
-        if configured == "openai":
-            if openai_provider.is_configured():
-                return "openai", "configured_openai_gpt6_luna_primary"
-            return "deterministic", "openai_key_unconfigured_fallback"
-
-        if configured == "ollama":
-            health = await self.check_ollama_health()
-            if health.get("available") and health.get("model_available"):
-                return "ollama", "configured_ollama_online"
-            return "deterministic", f"configured_ollama_unavailable: {health.get('status', 'offline')}"
-
-        # Strategy: configured == "auto"
-        is_production = self.settings.app_env.lower() in ("production", "staging")
-        if is_production:
-            if openai_provider.is_configured():
-                return "openai", "production_openai_gpt6_luna_primary"
-            return "deterministic", "cloud_production_localhost_skipped"
-
-        # Local development: prefer Ollama Qwen3:4b when available
-        health = await self.check_ollama_health()
-        if health.get("available") and health.get("model_available"):
-            return "ollama", "ollama_service_online_and_ready"
-
         if openai_provider.is_configured():
-            return "openai", "development_openai_fallback_over_ollama"
+            return "openai", "configured_openai_gpt6_luna_primary"
 
-        return "deterministic", f"ollama_unavailable: {health.get('status', 'offline')}"
+        return "deterministic", "openai_key_unconfigured_deterministic_grounding"
 
     async def generate_answer(
         self,
@@ -203,7 +107,7 @@ class GroundedResponseGenerator:
         # 2. Build verified factual summary text
         facts_summary = self._format_factual_summary(extracted, query_result)
 
-        # 3. Resolve active AI provider (OpenAI vs. Ollama vs. Deterministic)
+        # 3. Resolve active AI provider (OpenAI GPT-6 Luna vs. Deterministic)
         active_provider, provider_reason = await self.resolve_ai_provider()
         log.info(
             "ai_provider_resolved",
@@ -259,79 +163,9 @@ class GroundedResponseGenerator:
                 )
                 # Fall through to deterministic fallback
 
-        if active_provider == "ollama":
-            system_prompt = (
-                "You are the official Tamil Nadu Weather Intelligence AI Agent. "
-                "Your answers must be 100% FACTUAL and STRICTLY BASED on the verified Microsoft Fabric data provided below. "
-                "NEVER invent, estimate, or hallucinate weather values or measurements. "
-                "Quote the verified numbers directly with appropriate units (°C, mm, %, AQI). "
-                "If rainfall or another metric is unmeasured or missing, clearly state that it is unmeasured. "
-                "Be clear, concise, and helpful."
-            )
-
-            user_prompt = (
-                f"User Question: {query}\n\n"
-                f"VERIFIED FABRIC LAKEHOUSE DATA:\n{facts_summary}\n\n"
-                f"Data Source: {source}\n"
-                f"Observation Timestamp: {timestamp} (Asia/Kolkata IST)\n\n"
-                f"Please formulate a natural, complete, and precise response answering the user's question directly based on this data."
-            )
-
-            try:
-                llm_text = await self._call_ollama(prompt=user_prompt, system=system_prompt)
-                if llm_text and len(llm_text.strip()) > 15:
-                    final_answer = llm_text.strip()
-                    data_status = query_result.get("data_status") or ("CACHED" if query_result.get("is_cached") else "LIVE")
-                    status_tag = f" [{data_status}]" if data_status in ("LIVE", "CACHED") else ""
-                    if "Data source:" not in final_answer:
-                        final_answer += f"\n\n*Data source: {source}{status_tag} | Observation time: {timestamp} (IST)*"
-                    return final_answer, suggestions
-            except Exception as exc:
-                log.warning(
-                    "ollama_llm_fallback_engaged",
-                    error_type=type(exc).__name__,
-                    error=str(exc),
-                    model=self.model,
-                )
-
-        # 4. Deterministic engine (used when Ollama is offline or bypassed in production)
+        # 4. Deterministic engine (used when OpenAI is unconfigured or during API transient errors)
         deterministic_answer = self._generate_deterministic_answer(extracted, query_result, facts_summary)
         return deterministic_answer, suggestions
-
-    async def _call_ollama(self, prompt: str, system: str = "") -> Optional[str]:
-        """Call Ollama Qwen3:4b model with streaming=False and configurable timeout."""
-        url = f"{self.base_url}/api/generate"
-        payload = {
-            "model": self.model,
-            "prompt": prompt,
-            "system": system,
-            "stream": False,
-            "options": {
-                "temperature": 0.2,
-                "top_p": 0.9,
-                "num_predict": 120,
-            },
-        }
-        timeout_val = float(getattr(self.settings, "ai_request_timeout", 30))
-        connect_val = float(getattr(self.settings, "ollama_connect_timeout", 2.5))
-        timeout_cfg = httpx.Timeout(timeout_val, connect=connect_val)
-        async with httpx.AsyncClient(timeout=timeout_cfg) as client:
-            resp = await client.post(url, json=payload)
-            resp.raise_for_status()
-            data = resp.json()
-            raw = data.get("response", "").strip()
-
-            if not raw:
-                return None
-
-            # Clean Qwen thinking tags if present
-            if "<think>" in raw:
-                if "</think>" in raw:
-                    raw = raw.split("</think>")[-1].strip()
-                else:
-                    raw = raw.replace("<think>", "").strip()
-
-            return raw if raw else None
 
     def _format_factual_summary(
         self, extracted: ExtractedIntent, res: Dict[str, Any]

@@ -1,4 +1,4 @@
-"""AI router — natural-language weather intelligence powered by local Qwen3:4b and Fabric Lakehouse.
+"""AI router — natural-language weather intelligence powered by OpenAI GPT-6 Luna and Fabric Lakehouse.
 
 Provides conversational weather insights, entity-extracted analytics,
 period comparisons, and structured chart recommendations.
@@ -113,20 +113,16 @@ async def clear_session_endpoint(conversation_id: str):
 
 @router.get("/health")
 async def ai_health_endpoint():
-    """Health check for AI engine, OpenAI GPT-6 Luna, Ollama service, and Fabric connectivity."""
+    """Health check for AI engine, OpenAI GPT-6 Luna, and Fabric connectivity."""
     active_provider, provider_reason = await ai_service.generator.resolve_ai_provider()
-    configured_provider = (ai_service.settings.ai_provider or "auto").strip().lower()
+    configured_provider = (ai_service.settings.ai_provider or "openai").strip().lower()
     openai_health = ai_service.openai_provider.get_health_status()
-    ollama_health = await ai_service.generator.check_ollama_health()
 
-    fallback_active = active_provider == "deterministic" and configured_provider in ("openai", "ollama")
+    fallback_active = active_provider == "deterministic" and configured_provider == "openai"
 
     if active_provider == "openai":
         model_name = ai_service.openai_provider.model
         provider_status = openai_health.get("status", "ready")
-    elif active_provider == "ollama":
-        model_name = ai_service.settings.ollama_model
-        provider_status = ollama_health.get("status", "online")
     else:
         model_name = "deterministic-rules"
         provider_status = "fallback_active" if fallback_active else "deterministic"
@@ -148,6 +144,5 @@ async def ai_health_endpoint():
         "token_usage": openai_health.get("token_usage", {}),
         "provider_reason": provider_reason,
         "openai": openai_health,
-        "ollama": ollama_health,
         "active_sessions": session_manager.active_sessions_count(),
     }

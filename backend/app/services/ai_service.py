@@ -3,7 +3,7 @@
 Orchestrates natural language understanding (intent classification, entity extraction),
 conversational memory (follow-up context resolution),
 Fabric data-grounded query routing, structured chart generation,
-and factually grounded explanations powered by Qwen3:4b.
+and factually grounded explanations powered by OpenAI GPT-6 Luna.
 """
 
 from datetime import date

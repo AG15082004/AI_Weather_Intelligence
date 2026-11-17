@@ -34,7 +34,7 @@ async def get_operational_status() -> Dict[str, Any]:
 
     # AI Provider telemetry
     active_provider, provider_reason = await ai_service.generator.resolve_ai_provider()
-    ollama_health = await ai_service.generator.check_ollama_health()
+    openai_configured = ai_service.openai_provider.is_configured()
 
     return {
         "status": "healthy",
@@ -56,7 +56,8 @@ async def get_operational_status() -> Dict[str, Any]:
             "status": "healthy",
             "active_provider": active_provider,
             "provider_reason": provider_reason,
-            "ollama_available": ollama_health.get("available", False),
+            "openai_configured": openai_configured,
+            "model": ai_service.openai_provider.model,
             "avg_latency_ms": summary["ai_metrics"]["avg_duration_ms"],
         },
         "cache": shared_cache.get_stats(),

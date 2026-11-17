@@ -97,9 +97,15 @@ class DashboardService:
 
         try:
             import json
+            from app.services.openai_provider import openai_provider
 
-            result = await self._ai_service._call_ollama(prompt=prompt, system=system)
-            widgets = json.loads(result.strip())
+            raw_text, _ = await openai_provider.generate_response(prompt=prompt, instructions=system)
+            cleaned_text = raw_text.strip()
+            if cleaned_text.startswith("```"):
+                cleaned_text = cleaned_text.strip("`")
+                if cleaned_text.startswith("json"):
+                    cleaned_text = cleaned_text[4:].strip()
+            widgets = json.loads(cleaned_text)
 
             dashboard = {
                 "name": f"Custom: {prompt[:50]}",

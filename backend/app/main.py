@@ -184,12 +184,12 @@ async def health_check():
     Evaluates:
       - FastAPI API core
       - Microsoft Fabric telemetry and connectivity state (cached, non-blocking)
-      - AI Provider status (healthy via deterministic fallback even if Ollama offline)
+      - AI Provider status (OpenAI GPT-6 Luna or deterministic grounding)
       - Data freshness and district coverage
     """
     summary = metrics_service.get_summary()
     active_prov, prov_reason = await ai_service.generator.resolve_ai_provider()
-    ollama_health = await ai_service.generator.check_ollama_health()
+    openai_configured = ai_service.openai_provider.is_configured()
 
     fabric_status = summary["fabric_metrics"]["status"]
     
@@ -227,7 +227,8 @@ async def health_check():
                 "status": "healthy",
                 "active_provider": active_prov,
                 "provider_reason": prov_reason,
-                "ollama_available": ollama_health.get("available", False),
+                "openai_configured": openai_configured,
+                "model": ai_service.openai_provider.model,
             },
             "data_freshness": summary["data_freshness"],
             "data_reliability": data_reliability_service.get_summary(),
