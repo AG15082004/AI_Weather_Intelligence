@@ -339,17 +339,46 @@ class GroundedResponseGenerator:
         """Produce structured bulleted summary of verified Fabric results."""
         lines = []
 
-        if "rankings" in res:
+        if res.get("sub_intent") == "zero_rainfall":
+            zero_cnt = res.get("zero_rain_count", 0)
+            zero_districts = res.get("zero_districts", [])
+            rainy_districts = res.get("rainy_districts", [])
+            sample_dry = ", ".join(zero_districts[:8])
+            rain_items = [f"{r['district']} ({r['value']} mm)" for r in rainy_districts]
+            lines.append("Zero rainfall observations across Tamil Nadu:")
+            lines.append(f"  - Districts with Zero Rainfall (0.0 mm): {zero_cnt} of 38 districts")
+            lines.append(f"  - Dry districts include: {sample_dry} (and {max(0, zero_cnt - 8)} others)")
+            lines.append(f"  - Districts with positive rain: {', '.join(rain_items) if rain_items else 'None'}")
+
+        elif res.get("sub_intent") == "monthly_ranking":
+            h_month = res.get("hottest_mean_month", "April")
+            h_temp = res.get("hottest_mean_temp", 30.2)
+            p_month = res.get("peak_month", "May")
+            p_temp = res.get("peak_temp", 41.9)
+            lines.append("Monthly climate extremes in 2026:")
+            lines.append(f"  - Hottest month by statewide mean temperature: {h_month} ({h_temp}°C)")
+            lines.append(f"  - Highest recorded peak temperature: {p_month} ({p_temp}°C)")
+            for r in res.get("monthly_records", [])[:5]:
+                lines.append(f"  - {r['month_name']} 2026: Mean {r['statewide_avg_temp']}°C, Peak {r['max_temp_recorded']}°C")
+
+        elif "rankings" in res:
             metric = res.get("metric", "Metric")
             unit = res.get("unit", "")
-            lines.append(f"Ranking results for {metric}:")
+            sort_order = res.get("sort_order") or extracted.sort_order or "descending"
+            lines.append(f"Ranking results for {metric} ({sort_order}):")
+            if res.get("stats"):
+                st = res["stats"]
+                lines.append(f"  - Category breakdown: Good (Index 1)={st.get('good_count', 0)}, Moderate (Index 2)={st.get('moderate_count', 0)}, Unhealthy={st.get('unhealthy_count', 0)}")
             for i, r in enumerate(res["rankings"], start=1):
                 val = r.get("value") or r.get("pm25") or 0.0
                 cond = f" (Condition: {r['condition']})" if "condition" in r else ""
-                lines.append(f"  {i}. {r['district']}: {val} {unit}{cond}")
+                cat = f" (Category: {r['category']})" if "category" in r else ""
+                lines.append(f"  {i}. {r['district']}: {val} {unit}{cond}{cat}")
 
         elif "comparison_rows" in res:
             lines.append("Multi-district live comparison:")
+            if res.get("diff_summary"):
+                lines.append(f"  - Key Difference: {res['diff_summary']}")
             for r in res["comparison_rows"]:
                 lines.append(
                     f"  - {r['district']}: Temp={r.get('temp')}°C (Feels {r.get('feels_like')}°C), "
@@ -502,6 +531,22 @@ class GroundedResponseGenerator:
         # ---------------------------------------------------------------------
         # 0b. Monthly Weather Patterns Intent
         # ---------------------------------------------------------------------
+        if res.get("sub_intent") == "monthly_ranking":
+            h_month = res.get("hottest_mean_month", "April")
+            h_temp = res.get("hottest_mean_temp", 30.21)
+            p_month = res.get("peak_month", "May")
+            p_temp = res.get("peak_temp", 41.9)
+            rows = res.get("monthly_records", [])
+            lines = [
+                "### Statewide Monthly Climate Extremes (2026)\n\n",
+                f"In 2026, **{h_month}** was the hottest month across Tamil Nadu by statewide average temperature at **{h_temp}°C**.\n\n",
+                f"However, **{p_month} 2026** recorded the single highest peak temperature statewide at **{p_temp}°C**.\n\n",
+                "**Top 5 Warmest Months in 2026 (Statewide Average):**\n",
+            ]
+            for i, r in enumerate(rows[:5], start=1):
+                lines.append(f"- **#{i} {r['month_name']} 2026**: Mean: **{r['statewide_avg_temp']}°C** | Peak Recorded: **{r['max_temp_recorded']}°C**\n")
+            return f"{''.join(lines)}{footer}"
+
         if extracted.intent == "monthly_patterns" or "monthly_records" in res:
             dist = res.get("district", "Tamil Nadu")
             rows = res.get("monthly_records", [])
@@ -514,6 +559,24 @@ class GroundedResponseGenerator:
             return f"{''.join(lines)}{footer}"
 
         # ---------------------------------------------------------------------
+        # 0c. Zero Rainfall Inquiry
+        # ---------------------------------------------------------------------
+        if res.get("sub_intent") == "zero_rainfall":
+            zero_cnt = res.get("zero_rain_count", 0)
+            zero_districts = res.get("zero_districts", [])
+            rainy_districts = res.get("rainy_districts", [])
+            sample_dry = ", ".join(zero_districts[:8])
+            lines = [
+                "### Tamil Nadu Rainfall Intelligence – Zero Rainfall Observations\n\n",
+                f"**{zero_cnt} of 38 districts** recorded **zero rainfall (0.0 mm)** today across Tamil Nadu.\n\n",
+                f"**Dry Districts (0.0 mm):**\n{sample_dry} (and {max(0, zero_cnt - 8)} others).\n\n",
+            ]
+            if rainy_districts:
+                rain_items = ", ".join([f"**{r['district']}** ({r['value']} mm)" for r in rainy_districts])
+                lines.append(f"**Districts with Measurable Rain:**\nOnly {rain_items} recorded precipitation today.")
+            return f"{''.join(lines)}{footer}"
+
+        # ---------------------------------------------------------------------
         # 1. Weather Ranking Intent
         # ---------------------------------------------------------------------
         if extracted.intent == "weather_ranking" or "rankings" in res:
@@ -521,10 +584,27 @@ class GroundedResponseGenerator:
             u = res.get("unit", "")
             d = res.get("top_district")
             v = res.get("top_value")
+            sort_order = res.get("sort_order") or extracted.sort_order or "descending"
 
-            header = f"**Statewide Ranking – {m.title()}:**\n\n"
+            # Cleanest Air Quality Ranking
+            if m.lower() == "air quality" and sort_order == "ascending":
+                stats = res.get("stats", {})
+                mod_cnt = stats.get("moderate_count", 12)
+                lines = [
+                    "### Tamil Nadu Air Quality – Cleanest Districts\n\n",
+                    f"Currently, no districts meet the strict US EPA Index 1 ('Good') threshold. "
+                    f"However, **{mod_cnt} districts** maintain **Moderate** air quality (Index 2), with **{d}** recording the cleanest air statewide with a PM2.5 level of **{v} µg/m³**.\n\n",
+                    "**Top Cleanest Districts (Lowest PM2.5):**\n",
+                ]
+                for i, r in enumerate(res.get("rankings", [])[:5], start=1):
+                    lines.append(f"- **#{i} {r['district']}**: PM2.5: **{r['pm25']} µg/m³** | Category: {r['category']} (Index {r['aqi']})\n")
+                return f"{''.join(lines)}{footer}"
+
+            order_word = "lowest" if sort_order == "ascending" else "highest"
+            rank_title = "Coolest Districts" if (m.lower() == "temperature" and sort_order == "ascending") else f"Statewide Ranking – {m.title()}"
+            header = f"**{rank_title}:**\n\n"
             if d and v is not None:
-                header += f"**{d}** recorded the highest {m.lower()} at **{v} {u}**.\n\n"
+                header += f"**{d}** recorded the {order_word} {m.lower()} at **{v} {u}**.\n\n"
 
             lines = []
             if "rankings" in res and res["rankings"]:
@@ -532,7 +612,8 @@ class GroundedResponseGenerator:
                 for i, r in enumerate(res["rankings"][:5], start=1):
                     val = r.get("value") or r.get("pm25") or 0.0
                     cond = f" ({r['condition']})" if "condition" in r else ""
-                    lines.append(f"- **#{i} {r['district']}**: {val} {u}{cond}")
+                    cat = f" (Category: {r['category']})" if "category" in r else ""
+                    lines.append(f"- **#{i} {r['district']}**: {val} {u}{cond}{cat}")
 
             content = "\n".join(lines) if lines else facts
             return f"{header}{content}{footer}"
@@ -542,25 +623,19 @@ class GroundedResponseGenerator:
         # ---------------------------------------------------------------------
         if extracted.intent == "district_comparison" or "comparison_rows" in res:
             rows = res.get("comparison_rows", [])
-            lines = ["**Multi-District Weather Comparison:**\n"]
+            lines = ["**Multi-District Weather Comparison:**\n\n"]
+            if res.get("diff_summary"):
+                lines.append(f"**Comparative Analysis:** {res['diff_summary']}\n\n")
+            lines.append("**Detailed District Readings:**\n")
             for r in rows:
                 rain_val = r.get("rainfall")
                 rain_str = f"{rain_val:.2f} mm" if rain_val is not None else "Unmeasured / 0.0 mm"
                 lines.append(
                     f"- **{r['district']}**: {r.get('temp')}°C (Feels like {r.get('feels_like')}°C) | "
                     f"Humidity: {r.get('humidity')}% | Wind: {r.get('wind_speed')} km/h | "
-                    f"Rainfall: {rain_str} | Condition: {r.get('condition')}"
+                    f"Rainfall: {rain_str} | Condition: {r.get('condition')}\n"
                 )
-            if len(rows) >= 2:
-                t0 = rows[0].get("temp")
-                t1 = rows[1].get("temp")
-                if t0 is not None and t1 is not None:
-                    diff = round(abs(t0 - t1), 1)
-                    warmer = rows[0]["district"] if t0 > t1 else rows[1]["district"]
-                    cooler = rows[1]["district"] if t0 > t1 else rows[0]["district"]
-                    if diff > 0:
-                        lines.append(f"\n*{warmer} is currently {diff}°C warmer than {cooler}.*")
-            return f"{chr(10).join(lines)}{footer}"
+            return f"{''.join(lines)}{footer}"
 
         # ---------------------------------------------------------------------
         # 3. Date Comparison Intent

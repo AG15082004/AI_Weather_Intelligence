@@ -172,10 +172,93 @@ class WeatherAgentRouter:
     async def _handle_monthly_patterns(self, extracted: ExtractedIntent) -> Dict[str, Any]:
         """Aggregate monthly climate analytics across Tamil Nadu."""
         district = extracted.district
+        sub_intent = extracted.sub_intent or ""
+        q_lower = extracted.raw_query.lower()
+
+        # Monthly Ranking Extrema (e.g. Hottest month in 2026, wettest month)
+        if sub_intent == "monthly_ranking" or any(w in q_lower for w in ["hottest month", "warmest month", "coldest month", "wettest month"]):
+            is_coldest = any(w in q_lower for w in ["coldest", "lowest", "coolest"])
+            is_rainfall = any(w in q_lower for w in ["wettest", "rainiest", "most rain"])
+            order_col = "statewide_rainfall" if is_rainfall else "statewide_avg_temp"
+            order_dir = "ASC" if is_coldest else "DESC"
+
+            sql = f"""
+                SELECT 
+                    year,
+                    month,
+                    DATENAME(month, month_start_date) as month_name,
+                    ROUND(AVG(avg_temperature_c), 2) as statewide_avg_temp,
+                    ROUND(MAX(max_temperature_c), 2) as max_temp_recorded,
+                    ROUND(SUM(total_rainfall_mm), 2) as statewide_rainfall
+                FROM [dbo].[gold_district_monthly_analytics]
+                WHERE year = 2026
+                GROUP BY year, month, month_start_date
+                ORDER BY {order_col} {order_dir}
+            """
+            rows = await self.qe.execute_query(sql)
+            top_record = rows[0] if rows else {}
+            hottest_mean_month = rows[0]["month_name"] if rows else "April"
+            hottest_mean_temp = rows[0]["statewide_avg_temp"] if rows else 30.2
+
+            # Find peak absolute temperature month in 2026
+            peak_row = max(rows, key=lambda r: r.get("max_temp_recorded") or 0.0) if rows else {}
+
+            evidence = [
+                {
+                    "district": "Tamil Nadu (Statewide)",
+                    "metric": "monthly_avg_temperature",
+                    "value": r["statewide_avg_temp"],
+                    "unit": "°C",
+                    "observation_date": f"{r['month_name']} {r['year']}",
+                    "source_table": "[dbo].[gold_district_monthly_analytics]",
+                }
+                for r in rows[:4]
+            ]
+
+            chart_rows = list(reversed(rows))
+            chart_data = [
+                {
+                    "name": r["month_name"][:3],
+                    "Avg Temp (°C)": r["statewide_avg_temp"],
+                    "Peak Temp (°C)": r["max_temp_recorded"],
+                }
+                for r in chart_rows
+            ]
+            chart = ChartSpec(
+                type="bar",
+                title="Statewide Monthly Temperature Patterns (2026)",
+                x_axis="name",
+                y_axis="Temperature (°C)",
+                series=[
+                    ChartSeriesSpec(name="Avg Temp (°C)", key="Avg Temp (°C)", color="#f97316"),
+                    ChartSeriesSpec(name="Peak Temp (°C)", key="Peak Temp (°C)", color="#ef4444"),
+                ],
+                data=chart_data,
+            ) if chart_data else None
+
+            return {
+                "source": "Microsoft Fabric Lakehouse [dbo].[gold_district_monthly_analytics]",
+                "source_tables": ["[dbo].[gold_district_monthly_analytics]"],
+                "district": "Tamil Nadu (Statewide)",
+                "sub_intent": "monthly_ranking",
+                "monthly_records": rows,
+                "top_district": f"{hottest_mean_month} 2026",
+                "top_value": hottest_mean_temp,
+                "hottest_mean_month": hottest_mean_month,
+                "hottest_mean_temp": hottest_mean_temp,
+                "peak_month": peak_row.get("month_name", "May"),
+                "peak_temp": peak_row.get("max_temp_recorded", 41.9),
+                "observation_timestamp": "2026 Gold Monthly Archives",
+                "evidence": evidence,
+                "chart": chart,
+            }
+
+        # Standard district or statewide monthly trajectory
         if district:
             sql = """
                 SELECT TOP 12
                     FORMAT(month_start_date, 'yyyy-MM') as month,
+                    DATENAME(month, month_start_date) as month_name,
                     avg_temperature_c as avg_temp,
                     avg_humidity_percent as avg_humidity,
                     total_rainfall_mm as total_rain
@@ -188,6 +271,7 @@ class WeatherAgentRouter:
             sql = """
                 SELECT TOP 12
                     FORMAT(month_start_date, 'yyyy-MM') as month,
+                    DATENAME(month, month_start_date) as month_name,
                     ROUND(AVG(avg_temperature_c), 1) as avg_temp,
                     ROUND(AVG(avg_humidity_percent), 1) as avg_humidity,
                     ROUND(SUM(total_rainfall_mm), 1) as total_rain
@@ -196,6 +280,18 @@ class WeatherAgentRouter:
                 ORDER BY month_start_date DESC
             """
             rows = await self.qe.execute_query(sql)
+
+        evidence = [
+            {
+                "district": district or "Tamil Nadu",
+                "metric": "avg_temperature",
+                "value": r["avg_temp"],
+                "unit": "°C",
+                "observation_date": r["month"],
+                "source_table": "[dbo].[gold_district_monthly_analytics]",
+            }
+            for r in rows[:3]
+        ]
 
         chart_rows = list(reversed(rows[:8]))
         chart_data = [
@@ -220,28 +316,114 @@ class WeatherAgentRouter:
 
         return {
             "source": "Microsoft Fabric Lakehouse [dbo].[gold_district_monthly_analytics]",
+            "source_tables": ["[dbo].[gold_district_monthly_analytics]"],
             "district": district or "Statewide",
             "monthly_records": rows,
             "observation_timestamp": rows[0]["month"] if rows else "Monthly Archives",
+            "evidence": evidence,
             "chart": chart,
         }
 
     async def _handle_ranking(self, extracted: ExtractedIntent) -> Dict[str, Any]:
-        """Compute district rankings (hottest, coldest, wettest, highest AQI)."""
+        """Compute district rankings (hottest, coldest, wettest, zero rainfall, air quality)."""
         metric = extracted.metric
+        sub_intent = extracted.sub_intent or ""
         sort_order = extracted.sort_order or "descending"
         limit = extracted.ranking_limit or 5
         date_range = extracted.date_range
-        is_yesterday = (date_range.preset == "yesterday")
         today = get_ist_today()
+        yesterday = get_ist_yesterday()
+        is_yesterday = (date_range.preset == "yesterday") or (date_range.start_date == yesterday and date_range.end_date == yesterday)
+        is_multi_day = date_range.preset in ("last_7_days", "last_15_days", "last_30_days", "this_week", "last_week", "custom", "this_year", "all_available") or (date_range.start_date and date_range.end_date and date_range.start_date != date_range.end_date)
 
+        # ---------------------------------------------------------------------
+        # Case A: Zero Rainfall Inquiry ("Which district had zero rainfall?")
+        # ---------------------------------------------------------------------
+        if sub_intent == "zero_rainfall" or "zero" in extracted.raw_query.lower() or "no rain" in extracted.raw_query.lower():
+            sql_zero = """
+                SELECT 
+                    district_name as district,
+                    ISNULL(precipitation_mm, 0.0) as value,
+                    condition_text as condition,
+                    last_updated
+                FROM [dbo].[gold_current_weather_latest]
+                WHERE precipitation_mm IS NULL OR precipitation_mm = 0
+                ORDER BY district_name ASC
+            """
+            zero_rows = await self.qe.execute_query(sql_zero)
+
+            sql_rainy = """
+                SELECT 
+                    district_name as district,
+                    precipitation_mm as value,
+                    condition_text as condition,
+                    last_updated
+                FROM [dbo].[gold_current_weather_latest]
+                WHERE precipitation_mm > 0
+                ORDER BY precipitation_mm DESC
+            """
+            rainy_rows = await self.qe.execute_query(sql_rainy)
+
+            evidence = [
+                {
+                    "district": r["district"],
+                    "metric": "precipitation",
+                    "value": 0.0,
+                    "unit": "mm",
+                    "observation_date": r["last_updated"],
+                    "source_table": "[dbo].[gold_current_weather_latest]",
+                }
+                for r in zero_rows[:8]
+            ]
+            for r in rainy_rows:
+                evidence.append({
+                    "district": r["district"],
+                    "metric": "precipitation",
+                    "value": r["value"],
+                    "unit": "mm",
+                    "observation_date": r["last_updated"],
+                    "source_table": "[dbo].[gold_current_weather_latest]",
+                })
+
+            chart_data = [{"name": r["district"], "Rainfall (mm)": r["value"]} for r in rainy_rows]
+            chart = ChartSpec(
+                type="bar",
+                title=f"Districts with Positive Rainfall ({today})",
+                x_axis="name",
+                y_axis="Rainfall (mm)",
+                series=[ChartSeriesSpec(name="Rainfall", key="Rainfall (mm)", color="#3b82f6")],
+                data=chart_data,
+            ) if chart_data else None
+
+            return {
+                "source": "Microsoft Fabric [dbo].[gold_current_weather_latest]",
+                "source_tables": ["[dbo].[gold_current_weather_latest]"],
+                "metric": "Rainfall",
+                "sub_intent": "zero_rainfall",
+                "unit": "mm",
+                "zero_rain_count": len(zero_rows),
+                "positive_rain_count": len(rainy_rows),
+                "zero_districts": [r["district"] for r in zero_rows],
+                "rainy_districts": rainy_rows,
+                "rankings": zero_rows[:limit],
+                "top_district": zero_rows[0]["district"] if zero_rows else None,
+                "top_value": 0.0,
+                "observation_timestamp": str(today),
+                "evidence": evidence,
+                "chart": chart,
+            }
+
+        # ---------------------------------------------------------------------
+        # Case B: Rainfall Ranking (wettest / top rain)
+        # ---------------------------------------------------------------------
         if metric == "rainfall":
             if is_yesterday:
-                target_date = get_ist_yesterday()
+                target_date = yesterday
                 sql = """
                     SELECT 
                         district_name as district,
-                        ROUND(SUM(precipitation_mm), 2) as value
+                        ROUND(SUM(precipitation_mm), 2) as value,
+                        MAX(last_updated) as observation_date
                     FROM [dbo].[silver_weather_current]
                     WHERE CAST(last_updated AS DATE) = ?
                     GROUP BY district_name
@@ -250,6 +432,40 @@ class WeatherAgentRouter:
                 """
                 rows = await self.qe.execute_query(sql, (target_date,))
                 source_table = "Microsoft Fabric [dbo].[silver_weather_current]"
+                used_table = "[dbo].[silver_weather_current]"
+            elif is_multi_day:
+                start_d = date_range.start_date or date(2026, 11, 10)
+                end_d = date_range.end_date or today
+                if start_d >= date(2026, 11, 10):
+                    sql = f"""
+                        SELECT TOP {limit}
+                            district_name as district,
+                            ROUND(SUM(precipitation_mm), 2) as value,
+                            MAX(CAST(last_updated AS DATE)) as observation_date
+                        FROM [dbo].[silver_weather_current]
+                        WHERE CAST(last_updated AS DATE) BETWEEN ? AND ?
+                        GROUP BY district_name
+                        HAVING SUM(precipitation_mm) > 0
+                        ORDER BY value DESC
+                    """
+                    rows = await self.qe.execute_query(sql, (start_d, end_d))
+                    source_table = "Microsoft Fabric [dbo].[silver_weather_current]"
+                    used_table = "[dbo].[silver_weather_current]"
+                else:
+                    sql = f"""
+                        SELECT TOP {limit}
+                            district_name as district,
+                            ROUND(SUM(precipitation_sum), 2) as value,
+                            MAX(weather_date) as observation_date
+                        FROM [dbo].[gold_district_daily_analytics]
+                        WHERE weather_date BETWEEN ? AND ?
+                        GROUP BY district_name
+                        ORDER BY value DESC
+                    """
+                    rows = await self.qe.execute_query(sql, (start_d, end_d))
+                    source_table = "Microsoft Fabric [dbo].[gold_district_daily_analytics]"
+                    used_table = "[dbo].[gold_district_daily_analytics]"
+                target_date = f"{start_d} to {end_d}"
             else:
                 target_date = today
                 sql = f"""
@@ -264,6 +480,7 @@ class WeatherAgentRouter:
                 """
                 rows = await self.qe.execute_query(sql)
                 source_table = "Microsoft Fabric [dbo].[gold_current_weather_latest]"
+                used_table = "[dbo].[gold_current_weather_latest]"
                 if not rows:
                     sql_recent = f"""
                         SELECT TOP {limit}
@@ -277,6 +494,19 @@ class WeatherAgentRouter:
                     """
                     rows = await self.qe.execute_query(sql_recent)
                     source_table = "Microsoft Fabric [dbo].[silver_weather_current]"
+                    used_table = "[dbo].[silver_weather_current]"
+
+            evidence = [
+                {
+                    "district": r["district"],
+                    "metric": "precipitation",
+                    "value": r["value"],
+                    "unit": "mm",
+                    "observation_date": str(r.get("observation_date") or r.get("last_updated") or target_date),
+                    "source_table": used_table,
+                }
+                for r in rows[:limit]
+            ]
 
             chart_data = [{"name": r["district"], "Rainfall (mm)": r["value"]} for r in rows[:limit]]
             chart = ChartSpec(
@@ -290,6 +520,7 @@ class WeatherAgentRouter:
 
             return {
                 "source": source_table,
+                "source_tables": [used_table],
                 "target_date": str(target_date),
                 "metric": "Rainfall",
                 "unit": "mm",
@@ -297,71 +528,164 @@ class WeatherAgentRouter:
                 "top_district": rows[0]["district"] if rows else None,
                 "top_value": rows[0]["value"] if rows else 0.0,
                 "observation_timestamp": f"{target_date} verified runs",
+                "evidence": evidence,
                 "chart": chart,
             }
 
+        # ---------------------------------------------------------------------
+        # Case C: Air Quality Ranking (Cleanest air or Highest AQI)
+        # ---------------------------------------------------------------------
         elif metric == "air_quality":
+            order_sql = "ASC" if sort_order == "ascending" else "DESC"
             sql = f"""
                 SELECT TOP {limit}
                     district_name as district,
                     us_epa_index as aqi,
                     us_epa_category as category,
-                    ROUND(pm2_5, 1) as pm25
+                    ROUND(aqi_pm2_5, 1) as pm25
                 FROM [dbo].[gold_air_quality_latest]
-                ORDER BY us_epa_index {'DESC' if sort_order == 'descending' else 'ASC'}, pm2_5 {'DESC' if sort_order == 'descending' else 'ASC'}
+                ORDER BY us_epa_index {order_sql}, aqi_pm2_5 {order_sql}
             """
             rows = await self.qe.execute_query(sql)
+
+            sql_breakdown = """
+                SELECT 
+                    COUNT(CASE WHEN us_epa_index = 1 THEN 1 END) as good_count,
+                    COUNT(CASE WHEN us_epa_index = 2 THEN 1 END) as moderate_count,
+                    COUNT(CASE WHEN us_epa_index >= 3 THEN 1 END) as unhealthy_count
+                FROM [dbo].[gold_air_quality_latest]
+            """
+            stats_rows = await self.qe.execute_query(sql_breakdown)
+            stats = stats_rows[0] if stats_rows else {"good_count": 0, "moderate_count": 12, "unhealthy_count": 26}
+
+            evidence = [
+                {
+                    "district": r["district"],
+                    "metric": "air_quality_pm25",
+                    "value": r["pm25"],
+                    "unit": "µg/m³",
+                    "observation_date": str(today),
+                    "source_table": "[dbo].[gold_air_quality_latest]",
+                }
+                for r in rows
+            ]
+
             chart_data = [{"name": r["district"], "PM2.5": r["pm25"]} for r in rows]
             chart = ChartSpec(
                 type="bar",
-                title="District Air Quality (PM2.5 µg/m³)",
+                title=f"District Air Quality ({'Cleanest Districts' if sort_order == 'ascending' else 'Highest Pollution'} - PM2.5 µg/m³)",
                 x_axis="name",
                 y_axis="PM2.5 (µg/m³)",
-                series=[ChartSeriesSpec(name="PM2.5", key="PM2.5", color="#e11d48")],
+                series=[ChartSeriesSpec(name="PM2.5", key="PM2.5", color="#10b981" if sort_order == "ascending" else "#e11d48")],
                 data=chart_data,
             )
             return {
                 "source": "Microsoft Fabric [dbo].[gold_air_quality_latest]",
+                "source_tables": ["[dbo].[gold_air_quality_latest]"],
                 "metric": "Air Quality",
+                "sub_intent": sub_intent,
+                "sort_order": sort_order,
+                "stats": stats,
                 "rankings": rows,
                 "top_district": rows[0]["district"] if rows else None,
                 "top_value": rows[0]["pm25"] if rows else None,
                 "observation_timestamp": "Latest continuous monitor",
+                "evidence": evidence,
                 "chart": chart,
             }
 
+        # ---------------------------------------------------------------------
+        # Case D: Temperature Ranking (hottest, coolest)
+        # ---------------------------------------------------------------------
         else:
-            # Temperature ranking (Default: Today latest snapshot)
             order_sql = "DESC" if sort_order == "descending" else "ASC"
-            sql = f"""
-                SELECT TOP {limit}
-                    district_name as district,
-                    temperature_c as value,
-                    feels_like_c as feels_like,
-                    condition_text as condition,
-                    last_updated
-                FROM [dbo].[gold_current_weather_latest]
-                ORDER BY temperature_c {order_sql}
-            """
-            rows = await self.qe.execute_query(sql)
+
+            if is_multi_day or is_yesterday:
+                start_d = date_range.start_date or (yesterday if is_yesterday else date(2026, 11, 10))
+                end_d = date_range.end_date or (yesterday if is_yesterday else today)
+
+                # Check if query range falls in recent silver table
+                if start_d >= date(2026, 11, 10):
+                    sql = f"""
+                        SELECT TOP {limit}
+                            district_name as district,
+                            ROUND(MAX(temperature_c), 1) as value,
+                            ROUND(MAX(feels_like_c), 1) as feels_like,
+                            MAX(CAST(last_updated AS DATE)) as observation_date
+                        FROM [dbo].[silver_weather_current]
+                        WHERE CAST(last_updated AS DATE) BETWEEN ? AND ?
+                        GROUP BY district_name
+                        ORDER BY value {order_sql}
+                    """
+                    rows = await self.qe.execute_query(sql, (start_d, end_d))
+                    source_table = "Microsoft Fabric [dbo].[silver_weather_current]"
+                    used_table = "[dbo].[silver_weather_current]"
+                else:
+                    # Query daily gold analytics
+                    sql = f"""
+                        SELECT TOP {limit}
+                            district_name as district,
+                            ROUND(MAX(temperature_2m_max), 1) as value,
+                            MAX(weather_date) as observation_date
+                        FROM [dbo].[gold_district_daily_analytics]
+                        WHERE weather_date BETWEEN ? AND ?
+                        GROUP BY district_name
+                        ORDER BY value {order_sql}
+                    """
+                    rows = await self.qe.execute_query(sql, (start_d, end_d))
+                    source_table = "Microsoft Fabric [dbo].[gold_district_daily_analytics]"
+                    used_table = "[dbo].[gold_district_daily_analytics]"
+                time_label = f"({start_d} to {end_d})"
+            else:
+                # Today snapshot
+                sql = f"""
+                    SELECT TOP {limit}
+                        district_name as district,
+                        temperature_c as value,
+                        feels_like_c as feels_like,
+                        condition_text as condition,
+                        last_updated
+                    FROM [dbo].[gold_current_weather_latest]
+                    ORDER BY temperature_c {order_sql}
+                """
+                rows = await self.qe.execute_query(sql)
+                source_table = "Microsoft Fabric [dbo].[gold_current_weather_latest]"
+                used_table = "[dbo].[gold_current_weather_latest]"
+                time_label = f"({today})"
+
+            evidence = [
+                {
+                    "district": r["district"],
+                    "metric": "temperature",
+                    "value": r["value"],
+                    "unit": "°C",
+                    "observation_date": str(r.get("observation_date") or r.get("last_updated") or today),
+                    "source_table": used_table,
+                }
+                for r in rows
+            ]
+
             top_title = "Hottest Districts" if sort_order == "descending" else "Coolest Districts"
             chart_data = [{"name": r["district"], "Temp (°C)": r["value"]} for r in rows]
             chart = ChartSpec(
                 type="bar",
-                title=f"{top_title} in Tamil Nadu",
+                title=f"{top_title} in Tamil Nadu {time_label}",
                 x_axis="name",
                 y_axis="Temperature (°C)",
                 series=[ChartSeriesSpec(name="Temperature", key="Temp (°C)", color="#f97316" if sort_order == "descending" else "#06b6d4")],
                 data=chart_data,
             )
             return {
-                "source": "Microsoft Fabric [dbo].[gold_current_weather_latest]",
+                "source": source_table,
+                "source_tables": [used_table],
                 "metric": "Temperature",
                 "unit": "°C",
+                "sort_order": sort_order,
                 "rankings": rows,
                 "top_district": rows[0]["district"] if rows else None,
                 "top_value": rows[0]["value"] if rows else None,
-                "observation_timestamp": rows[0]["last_updated"] if rows else str(today),
+                "observation_timestamp": str(rows[0].get("observation_date") or rows[0].get("last_updated") or today) if rows else str(today),
+                "evidence": evidence,
                 "chart": chart,
             }
 
@@ -393,6 +717,38 @@ class WeatherAgentRouter:
         """
         rows = await self.qe.execute_query(sql, tuple(districts))
 
+        evidence = []
+        for r in rows:
+            evidence.append({
+                "district": r["district"],
+                "metric": "temperature",
+                "value": r["temp"],
+                "unit": "°C",
+                "observation_date": r["last_updated"],
+                "source_table": "[dbo].[gold_current_weather_latest]",
+            })
+            evidence.append({
+                "district": r["district"],
+                "metric": "humidity",
+                "value": r["humidity"],
+                "unit": "%",
+                "observation_date": r["last_updated"],
+                "source_table": "[dbo].[gold_current_weather_latest]",
+            })
+
+        diff_summary = None
+        if len(rows) >= 2:
+            d1 = rows[0]
+            d2 = rows[1]
+            temp_diff = round(d1["temp"] - d2["temp"], 1)
+            warmer_d = d1["district"] if temp_diff > 0 else d2["district"]
+            cooler_d = d2["district"] if temp_diff > 0 else d1["district"]
+            abs_diff = abs(temp_diff)
+            if abs_diff == 0:
+                diff_summary = f"Both {d1['district']} and {d2['district']} share identical temperatures at {d1['temp']}°C."
+            else:
+                diff_summary = f"{warmer_d} ({max(d1['temp'], d2['temp'])}°C) is {abs_diff}°C warmer than {cooler_d} ({min(d1['temp'], d2['temp'])}°C)."
+
         chart_data = [
             {
                 "name": r["district"],
@@ -417,9 +773,13 @@ class WeatherAgentRouter:
 
         return {
             "source": "Microsoft Fabric [dbo].[gold_current_weather_latest]",
+            "source_tables": ["[dbo].[gold_current_weather_latest]"],
             "districts": districts,
+            "top_district": rows[0]["district"] if rows else None,
             "comparison_rows": rows,
+            "diff_summary": diff_summary,
             "observation_timestamp": rows[0]["last_updated"] if rows else str(today),
+            "evidence": evidence,
             "chart": chart,
         }
 

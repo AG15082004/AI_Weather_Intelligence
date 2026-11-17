@@ -153,12 +153,24 @@ class AIService:
         active_prov, _ = await self.generator.resolve_ai_provider()
         metrics_service.record_ai_query(provider=active_prov, duration_ms=gen_duration_ms, success=True)
 
-        # 6. Update conversational memory
-        session.update(extracted, clean_q, answer_text)
+        # 6. Update conversational memory with grounded turn entities
+        resolved_district = query_result.get("top_district") or query_result.get("district") or (extracted.districts[0] if extracted.districts else None)
+        resolved_districts = query_result.get("districts") or extracted.districts
+        session.update(
+            extracted,
+            clean_q,
+            answer_text,
+            resolved_district=resolved_district,
+            resolved_districts=resolved_districts,
+        )
 
         # 7. Extract chart specification if produced
         chart_obj = query_result.get("chart")
         chart_dict = chart_obj.model_dump() if isinstance(chart_obj, ChartSpec) else None
+
+        # Build verified evidence list
+        evidence_items = query_result.get("evidence", [])
+        source_tables = query_result.get("source_tables") or [query_result.get("source", "Microsoft Fabric Lakehouse")]
 
         # Build response payload
         res = {
@@ -166,10 +178,11 @@ class AIService:
             "answer": answer_text,
             "response": answer_text,  # For backwards compatibility
             "intent": extracted.intent,
-            "district": extracted.district,
-            "districts": extracted.districts,
+            "district": extracted.district or resolved_district,
+            "districts": extracted.districts or (resolved_districts if resolved_districts else []),
             "confidence": extracted.confidence,
-            "sources": [query_result.get("source", "Microsoft Fabric Lakehouse")],
+            "sources": source_tables,
+            "source_tables": source_tables,
             "applied_filters": {
                 "district": extracted.district,
                 "districts": extracted.districts,
@@ -184,7 +197,10 @@ class AIService:
                 "rankings_count": len(query_result.get("rankings", [])),
                 "data_points": len(query_result.get("data", [])),
             },
+            "evidence": evidence_items,
             "chart": chart_dict,
+            "query_status": "error" if query_result.get("error") else "success",
+            "data_state": query_result.get("data_status", "LIVE"),
             "data_status": query_result.get("data_status", "LIVE"),
             "data_source": query_result.get("data_source", "microsoft_fabric"),
             "is_stale": query_result.get("is_stale", False),

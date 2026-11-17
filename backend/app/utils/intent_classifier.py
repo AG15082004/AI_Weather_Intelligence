@@ -54,6 +54,11 @@ INTENT_PATTERNS = [
         r"\b(missing|unmeasured|data quality|gaps?|incomplete|unreported|null|completeness|missing observations?|missing data)\b",
         "data_quality_inquiry",
     ),
+    # Monthly ranking / seasonal extrema (e.g. hottest month in 2026)
+    (
+        r"\b(hottest month|warmest month|wettest month|rainiest month|coldest month|driest month|most rain month)\b",
+        "monthly_patterns",
+    ),
     # Monthly patterns / seasonality
     (
         r"\b(monthly|month by month|seasonal|seasonality|monthly patterns?|monthly trends?|monthly weather)\b",
@@ -63,6 +68,16 @@ INTENT_PATTERNS = [
     (
         r"\b(bulletin|weather report|report for|comprehensive report|executive summary)\b",
         "weather_report",
+    ),
+    # Zero rainfall / dry districts
+    (
+        r"\b(zero rainfall|no rain|without rain|dry district|dry districts|did not rain|didn't rain|0 rain|0 mm|zero rain)\b",
+        "weather_ranking",
+    ),
+    # Good air quality / cleanest air
+    (
+        r"\b(good air quality|cleanest air|best air|best aqi|clean air|low pollution|least polluted)\b",
+        "weather_ranking",
     ),
     # Rankings (hottest, coldest, wettest, highest, lowest, top, rank, maximum, minimum)
     (
@@ -96,7 +111,7 @@ INTENT_PATTERNS = [
     ),
     # Air Quality analysis
     (
-        r"\b(aqi|air quality|pollution|pm2\.5|pm10|pollutant|smog|unhealthy air|cleanest air)\b",
+        r"\b(aqi|air quality|pollution|pm2\.5|pm10|pollutant|smog|unhealthy air)\b",
         "air_quality_analysis",
     ),
     # Rainfall analysis
@@ -164,36 +179,61 @@ def classify_intent_rule_based(query: str) -> ExtractedIntent:
 
     # 4. Multi-district comparison check: if multiple districts found and comparison keyword present
     if len(districts) >= 2 or (
-        ("compare" in q_lower or "vs" in q_lower or "versus" in q_lower)
+        ("compare" in q_lower or "vs" in q_lower or "versus" in q_lower or "difference" in q_lower)
         and districts
     ):
         return ExtractedIntent(
             intent="district_comparison",
             metric=metric if metric != "general" else "temperature",
             aggregation="comparison",
+            time_context="daily" if (date_range.is_explicit and date_range.preset != "today") else "current",
             district=primary_district,
             districts=districts,
             date_range=date_range,
+            comparison_type="district",
+            required_source_table="dbo.gold_current_weather_latest" if (not date_range.is_explicit or date_range.preset == "today") else "dbo.gold_district_daily_analytics",
             confidence=0.95,
             raw_query=q_clean,
         )
 
     # 5. Detect Intent from patterns
     detected_intent: IntentType = "general_weather_question"
-    for pat, intent_name in INTENT_PATTERNS:
-        if re.search(pat, q_lower):
-            detected_intent = intent_name  # type: ignore
-            break
+    sub_intent: Optional[str] = None
+
+    # Check specialized sub-intents first
+    if re.search(r"\b(zero rainfall|no rain|without rain|dry district|dry districts|did not rain|didn't rain|0 rain|0 mm|zero rain)\b", q_lower):
+        detected_intent = "weather_ranking"
+        sub_intent = "zero_rainfall"
+        metric = "rainfall"
+    elif re.search(r"\b(good air quality|cleanest air|best air|best aqi|clean air|low pollution|least polluted)\b", q_lower):
+        detected_intent = "weather_ranking"
+        sub_intent = "cleanest_air"
+        metric = "air_quality"
+    elif re.search(r"\b(hottest month|warmest month|wettest month|rainiest month|coldest month|driest month)\b", q_lower):
+        detected_intent = "monthly_patterns"
+        sub_intent = "monthly_ranking"
+        metric = "temperature" if any(w in q_lower for w in ["hottest", "warmest", "coldest"]) else "rainfall"
+    else:
+        for pat, intent_name in INTENT_PATTERNS:
+            if re.search(pat, q_lower):
+                detected_intent = intent_name  # type: ignore
+                break
 
     # 6. Specific refinements for rankings and aggregations
     aggregation: AggregationType = "current"
     sort_order = None
 
     if detected_intent == "weather_ranking":
-        if any(w in q_lower for w in ["hottest", "highest", "warmest", "max", "maximum", "peak", "most rain", "top"]):
+        if sub_intent == "zero_rainfall":
+            sort_order = "ascending"
+            aggregation = "minimum"
+        elif sub_intent == "cleanest_air":
+            sort_order = "ascending"
+            aggregation = "minimum"
+        elif any(w in q_lower for w in ["hottest", "highest", "warmest", "max", "maximum", "peak", "most rain", "top"]):
             sort_order = "descending"
             aggregation = "maximum"
-        elif any(w in q_lower for w in ["coldest", "lowest", "min", "minimum", "least", "bottom"]):
+        elif any(w in q_lower for w in ["coldest", "lowest", "min", "minimum", "least", "bottom", "cleanest", "clean", "good"]):
             sort_order = "ascending"
             aggregation = "minimum"
         else:
@@ -215,9 +255,22 @@ def classify_intent_rule_based(query: str) -> ExtractedIntent:
     elif detected_intent == "statewide_summary":
         aggregation = "average"
     elif detected_intent == "monthly_patterns":
-        aggregation = "trend"
+        aggregation = "maximum" if sub_intent == "monthly_ranking" else "trend"
+        if sub_intent == "monthly_ranking":
+            sort_order = "descending"
     elif detected_intent == "data_quality_inquiry":
         aggregation = "current"
+
+    # 7. Determine temporal scope (time_context)
+    time_context = "current"
+    if detected_intent == "monthly_patterns" or "month" in q_lower or date_range.preset in ("this_month", "last_month", "last_90_days"):
+        time_context = "monthly"
+    elif date_range.preset in ("yesterday", "last_7_days", "last_15_days", "last_30_days", "this_week", "last_week", "custom"):
+        time_context = "daily"
+    elif date_range.preset in ("this_year", "all_available") or "2026" in q_lower:
+        time_context = "historical"
+    else:
+        time_context = "current"
 
     # If general intent with a specific district and no special keywords, treat as current weather or historical based on date
     if detected_intent == "general_weather_question" and primary_district:
@@ -226,15 +279,33 @@ def classify_intent_rule_based(query: str) -> ExtractedIntent:
         elif date_range.preset in ("yesterday", "last_7_days", "custom", "all_available"):
             detected_intent = "historical_weather"
 
+    # 8. Determine required source table
+    if time_context == "current":
+        required_source_table = "dbo.gold_air_quality_latest" if metric == "air_quality" else "dbo.gold_current_weather_latest"
+    elif time_context == "daily":
+        required_source_table = "dbo.silver_weather_current" if (date_range.start_date and date_range.start_date.month == 11 and date_range.start_date.day >= 10) else "dbo.gold_district_daily_analytics"
+    elif time_context == "monthly":
+        required_source_table = "dbo.gold_district_monthly_analytics"
+    elif time_context == "historical":
+        required_source_table = "dbo.gold_district_daily_analytics"
+    else:
+        required_source_table = "dbo.gold_current_weather_latest"
+
+    if detected_intent == "district_intelligence":
+        required_source_table = "dbo.dim_district"
+
     return ExtractedIntent(
         intent=detected_intent,
+        sub_intent=sub_intent,
         metric=metric,
         aggregation=aggregation,
+        time_context=time_context,
         district=primary_district,
         districts=districts,
         date_range=date_range,
         sort_order=sort_order,  # type: ignore
-        confidence=0.9,
+        required_source_table=required_source_table,
+        confidence=0.92,
         raw_query=q_clean,
     )
 
