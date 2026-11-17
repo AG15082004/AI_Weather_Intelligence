@@ -13,3 +13,7 @@ htmlcov/
 .git
 .gitignore
 .env
+*.md
+test_*.py
+run_*.py
+diagnose_*.py
