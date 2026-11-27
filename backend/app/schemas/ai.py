@@ -146,5 +146,11 @@ class AIChatResponse(BaseModel):
     chart: Optional[ChartSpec] = Field(None, description="Structured chart specification if applicable")
     query_status: str = Field("success", description="Status of analytical query (success, error, partial)")
     data_state: str = Field("LIVE", description="State of data: LIVE, CACHED, FALLBACK, UNAVAILABLE")
+    data_status: Optional[str] = Field("LIVE", description="Duplicate status field for UI consistency")
+    data_source: Optional[str] = Field("microsoft_fabric", description="Data source name")
+    is_stale: bool = Field(False, description="Whether data is stale")
+    warning: Optional[str] = Field(None, description="Warning message if any")
+    request_id: Optional[str] = Field(None, description="Unique diagnostic request identifier")
+    validation_passed: Optional[bool] = Field(True, description="Strict validation of district match")
     follow_up_suggestions: List[str] = Field(default_factory=list, description="Contextual follow-up suggestions")
 

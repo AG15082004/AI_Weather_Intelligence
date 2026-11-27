@@ -11,6 +11,7 @@ import uuid
 import structlog
 
 from app.schemas.ai import DateRangeSpecification, ExtractedIntent, IntentType, MetricType
+from app.utils.district_extractor import canonical_district_name
 
 log = structlog.get_logger()
 
@@ -38,14 +39,14 @@ class ConversationSession:
     ) -> None:
         """Update session context with verified turn entities."""
         if resolved_district:
-            self.last_district = resolved_district
+            self.last_district = canonical_district_name(resolved_district) or resolved_district
         elif extracted.district:
-            self.last_district = extracted.district
+            self.last_district = canonical_district_name(extracted.district) or extracted.district
 
         if resolved_districts:
-            self.last_districts = resolved_districts
+            self.last_districts = [canonical_district_name(d) or d for d in resolved_districts]
         elif extracted.districts:
-            self.last_districts = extracted.districts
+            self.last_districts = [canonical_district_name(d) or d for d in extracted.districts]
 
         if extracted.date_range and extracted.date_range.is_explicit:
             self.last_date_range = extracted.date_range
@@ -78,8 +79,8 @@ class ConversationSession:
 
         # 1. District inheritance: If user didn't mention district, but previous turn had one
         if not extracted.district and self.last_district:
-            # Check if query is a follow-up ("what about it?", "how about rainfall in that district?", "did it rain there?")
-            if any(w in q_lower for w in ["there", "it", "that district", "that place", "same district", "then", "also", "same", "temperature", "rain", "rainfall", "aqi", "humidity", "wind", "weather"]):
+            # Check if query is a follow-up ("what about it?", "what about its rainfall?", "how about rainfall in that district?", "did it rain there?")
+            if any(w in q_lower for w in ["there", "it", "its", "that district", "that place", "same district", "the district", "then", "also", "same", "temperature", "rain", "rainfall", "aqi", "humidity", "wind", "weather"]):
                 extracted.district = self.last_district
                 if extracted.intent in ("weather_ranking", "statewide_summary") and not any(w in q_lower for w in ["which district", "what district", "across tamil nadu", "statewide"]):
                     extracted.intent = "current_weather" if (not extracted.date_range.is_explicit or extracted.date_range.preset == "today") else "historical_weather"

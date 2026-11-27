@@ -12,6 +12,7 @@ from app.schemas.ai import AIChatRequest, AIChatResponse
 from app.services.ai_service import AIService
 from app.services.rate_limiter import ai_rate_limiter
 from app.services.session_memory import session_manager
+from app.utils.district_extractor import canonical_district_name
 from app.utils.security import sanitize_query
 
 router = APIRouter(prefix="/ai", tags=["ai"])
@@ -73,10 +74,12 @@ async def ai_query_endpoint(request: AIChatRequest, raw_request: Request):
     district_override = request.district
     if not district_override and filters.get("district") and str(filters.get("district")).lower() not in ("all", "all districts"):
         district_override = str(filters.get("district"))
+    district_override = canonical_district_name(district_override)
 
     districts_override = None
     if isinstance(filters.get("districts"), list) and filters.get("districts"):
-        districts_override = [str(d) for d in filters.get("districts") if str(d).lower() not in ("all", "all districts")]
+        raw_list = [str(d) for d in filters.get("districts") if str(d).lower() not in ("all", "all districts")]
+        districts_override = [canonical_district_name(d) for d in raw_list if canonical_district_name(d)]
 
     start_date_override = request.start_date
     end_date_override = request.end_date

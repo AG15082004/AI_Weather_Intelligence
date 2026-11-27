@@ -6,7 +6,6 @@ import {
   MapPin,
   Sun,
   Thermometer,
-  Wand2,
   Wind,
   type LucideIcon,
 } from "lucide-react";
@@ -75,12 +74,5 @@ export const NAV_ITEMS: NavItem[] = [
     shortLabel: "AI Chat",
     icon: Bot,
     description: "Natural-language weather insights",
-  },
-  {
-    path: "/dashboard-builder",
-    label: "Dashboard Builder",
-    shortLabel: "Builder",
-    icon: Wand2,
-    description: "Generate custom weather dashboards",
   },
 ];

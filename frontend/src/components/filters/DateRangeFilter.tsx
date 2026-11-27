@@ -2,7 +2,6 @@ import React, { useState } from "react";
 import {
   Calendar as CalendarIcon,
   RotateCcw,
-  Clock,
   Check,
   AlertCircle,
   ArrowRightLeft,
@@ -16,7 +15,6 @@ import {
   getPresetDateRange,
   getIstTodayStr,
   validateDateRange,
-  formatDateRange,
 } from "@/lib/dateUtils";
 import { cn } from "@/lib/utils";
 
@@ -33,7 +31,6 @@ export interface DateRangeFilterProps {
   onStartDateChange?: (date: string) => void;
   onEndDateChange?: (date: string) => void;
   onReset?: () => void;
-  selectedDistrict?: string;
   className?: string;
   showComparisonToggle?: boolean;
   onToggleComparison?: () => void;
@@ -47,7 +44,6 @@ export function DateRangeFilter({
   onStartDateChange,
   onEndDateChange,
   onReset,
-  selectedDistrict,
   className,
   showComparisonToggle,
   onToggleComparison,
@@ -214,7 +210,11 @@ export function DateRangeFilter({
           <Button
             size="sm"
             onClick={handleApply}
-            className="h-8 gap-1 bg-sky-600 px-3 text-xs font-medium text-white hover:bg-sky-700"
+            className={cn(
+              "h-8 gap-1 bg-sky-600 px-3 text-xs font-medium text-white hover:bg-sky-700",
+              hasChanges && "ring-2 ring-sky-300 ring-offset-1"
+            )}
+            title={hasChanges ? "Apply the selected dates" : undefined}
           >
             <Check className="size-3.5" />
             Apply
@@ -261,39 +261,6 @@ export function DateRangeFilter({
         </div>
       )}
 
-      {/* Active Selection Banner */}
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-slate-100/80 px-3 py-1.5 text-xs text-slate-600">
-        <div className="flex flex-wrap items-center gap-3">
-          <div className="flex items-center gap-1.5">
-            <span className="font-semibold text-slate-700">Date Range:</span>
-            <span className="font-medium text-slate-900">
-              {formatDateRange(startDate, endDate)}
-            </span>
-          </div>
-
-          <div className="flex items-center gap-1">
-            <span className="text-slate-400">•</span>
-            <span className="font-semibold text-slate-700">District:</span>
-            <span className="font-medium text-slate-900">
-              {selectedDistrict && selectedDistrict !== "all"
-                ? selectedDistrict
-                : "All 38 Districts"}
-            </span>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-1.5">
-          <span className="inline-flex items-center gap-1 rounded bg-sky-100 px-2 py-0.5 text-[11px] font-semibold text-sky-800">
-            <Clock className="size-3" />
-            IST (Asia/Kolkata)
-          </span>
-          {hasChanges && (
-            <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800">
-              Unapplied Changes
-            </span>
-          )}
-        </div>
-      </div>
     </div>
   );
 }

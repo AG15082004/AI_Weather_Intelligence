@@ -1,0 +1,17 @@
+{
+  "name": "tn-weather-intelligence",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Runs all TN Weather Intelligence services defined in services.yaml",
+  "type": "module",
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "setup": "npm install && npm --prefix frontend install"
+  },
+  "devDependencies": {
+    "yaml": "2.6.1"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

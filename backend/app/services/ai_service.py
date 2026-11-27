@@ -9,6 +9,7 @@ and factually grounded explanations powered by OpenAI GPT-6 Luna.
 from datetime import date
 import time
 from typing import Any, Dict, List, Optional
+import uuid
 import structlog
 
 from app.config import get_settings
@@ -19,7 +20,7 @@ from app.services.metrics_service import metrics_service
 from app.services.session_memory import session_manager
 from app.services.weather_agent_router import WeatherAgentRouter
 from app.utils.date_extractor import extract_date_range
-from app.utils.district_extractor import ALL_TN_DISTRICTS, extract_districts, extract_single_district
+from app.utils.district_extractor import ALL_TN_DISTRICTS, canonical_district_name, extract_districts, extract_single_district
 from app.utils.intent_classifier import classify_intent_rule_based
 
 log = structlog.get_logger()
@@ -86,6 +87,7 @@ class AIService:
             }
 
         # 1. Retrieve or create conversational session
+        req_id = f"req-{uuid.uuid4().hex[:8]}"
         session = session_manager.get_or_create(conversation_id)
 
         # 2. Extract intent and parameters
@@ -153,6 +155,37 @@ class AIService:
         active_prov, _ = await self.generator.resolve_ai_provider()
         metrics_service.record_ai_query(provider=active_prov, duration_ms=gen_duration_ms, success=True)
 
+        # Structured diagnostic audit record (zero credentials or secret tokens logged)
+        canonical_dist = canonical_district_name(extracted.district) if extracted.district else None
+        selected_fabric_table = query_result.get("source_tables") or [query_result.get("source", "Microsoft Fabric Lakehouse")]
+        sql_district_param = query_result.get("sql_district_param") or canonical_dist
+        returned_dist = query_result.get("validated_district") or (query_result.get("data", [{}])[0].get("district") if query_result.get("data") else None)
+        returned_row_count = (
+            len(query_result.get("data", []))
+            or len(query_result.get("rankings", []))
+            or len(query_result.get("comparison_rows", []))
+            or (1 if query_result.get("details") else 0)
+        )
+        district_validation_status = query_result.get("validation_passed", True if not extracted.district else False)
+        query_execution_status = "error" if query_result.get("error") else "success"
+        ai_generation_status = "deterministic_fallback" if active_prov == "deterministic" else "llm_generated"
+
+        log.info(
+            "ai_request_diagnostics",
+            request_id=req_id,
+            original_question=clean_q,
+            extracted_district=extracted.district,
+            canonical_district=canonical_dist,
+            intent=extracted.intent,
+            selected_fabric_table=selected_fabric_table,
+            sql_district_param=sql_district_param,
+            returned_district=returned_dist,
+            returned_row_count=returned_row_count,
+            district_validation_status=district_validation_status,
+            query_execution_status=query_execution_status,
+            ai_generation_status=ai_generation_status,
+        )
+
         # 6. Update conversational memory with grounded turn entities
         resolved_district = query_result.get("top_district") or query_result.get("district") or (extracted.districts[0] if extracted.districts else None)
         resolved_districts = query_result.get("districts") or extracted.districts
@@ -174,6 +207,7 @@ class AIService:
 
         # Build response payload
         res = {
+            "request_id": req_id,
             "conversation_id": session.conversation_id,
             "answer": answer_text,
             "response": answer_text,  # For backwards compatibility
@@ -181,6 +215,7 @@ class AIService:
             "district": extracted.district or resolved_district,
             "districts": extracted.districts or (resolved_districts if resolved_districts else []),
             "confidence": extracted.confidence,
+            "validation_passed": district_validation_status,
             "sources": source_tables,
             "source_tables": source_tables,
             "applied_filters": {

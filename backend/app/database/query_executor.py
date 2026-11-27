@@ -4,6 +4,7 @@ Provides safe, parameterized query execution against the Fabric SQL
 database with error handling and structured logging.
 """
 
+import asyncio
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -54,6 +55,10 @@ class QueryExecutor:
 
     All queries MUST use parameterized placeholders (?) to prevent
     SQL injection. Direct string interpolation is never used.
+
+    Queries borrow a pooled connection and run in a worker thread so that
+    blocking ODBC calls never stall the event loop, and independent queries
+    (e.g. via asyncio.gather) execute concurrently.
     """
 
     def __init__(self) -> None:
@@ -61,53 +66,67 @@ class QueryExecutor:
         settings = get_settings()
         self._query_timeout = getattr(settings, "fabric_query_timeout", 25)
 
+    def _run_sync(
+        self,
+        conn: pyodbc.Connection,
+        sql: str,
+        params: Optional[Tuple[Any, ...]],
+        mode: str,
+    ) -> Any:
+        try:
+            conn.timeout = self._query_timeout
+        except Exception:
+            pass
+        cursor = conn.cursor()
+        try:
+            if params:
+                cursor.execute(sql, params)
+            else:
+                cursor.execute(sql)
+            if mode == "rows":
+                columns = [desc[0] for desc in cursor.description] if cursor.description else []
+                return [dict(zip(columns, row)) for row in cursor.fetchall()]
+            if mode == "scalar":
+                row = cursor.fetchone()
+                return row[0] if row else None
+            return cursor.rowcount
+        finally:
+            try:
+                cursor.close()
+            except Exception:
+                pass
+
+    async def _run(self, sql: str, params: Optional[Tuple[Any, ...]], mode: str) -> Any:
+        """Run a statement on a pooled connection, retrying once on a dropped connection."""
+        attempts = 2
+        for attempt in range(1, attempts + 1):
+            try:
+                async with self._pool.acquire() as conn:
+                    return await asyncio.to_thread(self._run_sync, conn, sql, params, mode)
+            except pyodbc.Error as exc:
+                classified = classify_db_error(exc)
+                retryable = isinstance(classified, (FabricConnectionError, FabricAuthenticationError))
+                if attempt < attempts and retryable:
+                    if isinstance(classified, FabricAuthenticationError):
+                        self._pool.fabric_service.invalidate_token()
+                    log.warning("query_retry_after_connection_error", error_type=type(classified).__name__)
+                    continue
+                raise
+
     async def execute_query(
         self,
         sql: str,
         params: Optional[Tuple[Any, ...]] = None,
     ) -> List[Dict[str, Any]]:
-        """Execute a SELECT query and return results as list of dicts.
-
-        Args:
-            sql: Parameterized SQL query string using ? placeholders.
-            params: Tuple of parameter values to bind.
-
-        Returns:
-            List of result rows as dicts keyed by column name.
-
-        Raises:
-            FabricDatabaseError / pyodbc.Error: On database errors.
-        """
+        """Execute a SELECT query and return results as list of dicts."""
         start_time = time.perf_counter()
-        cursor = None
         try:
-            conn = await self._pool.get_connection()
-            try:
-                conn.timeout = self._query_timeout
-            except Exception:
-                pass
-            cursor = conn.cursor()
-
-            if params:
-                cursor.execute(sql, params)
-            else:
-                cursor.execute(sql)
-
-            columns = [desc[0] for desc in cursor.description] if cursor.description else []
-            rows = cursor.fetchall()
-
+            results = await self._run(sql, params, "rows")
             duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
-            results = [dict(zip(columns, row)) for row in rows]
             metrics_service.record_fabric_query(success=True, duration_ms=duration_ms)
-            log.info(
-                "query_executed",
-                row_count=len(results),
-                column_count=len(columns),
-                duration_ms=duration_ms,
-            )
+            log.debug("query_executed", row_count=len(results), duration_ms=duration_ms)
             return results
-
-        except (pyodbc.Error, Exception) as exc:
+        except Exception as exc:
             duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
             metrics_service.record_fabric_query(success=False, duration_ms=duration_ms)
             classified = classify_db_error(exc)
@@ -118,51 +137,24 @@ class QueryExecutor:
                 error_type=type(classified).__name__,
                 error=str(exc),
             )
+            if classified is exc:
+                raise
             raise classified from exc
-        finally:
-            if cursor:
-                try:
-                    cursor.close()
-                except Exception:
-                    pass
 
     async def execute_scalar(
         self,
         sql: str,
         params: Optional[Tuple[Any, ...]] = None,
     ) -> Optional[Any]:
-        """Execute a query and return the first column of the first row.
-
-        Args:
-            sql: Parameterized SQL query string using ? placeholders.
-            params: Tuple of parameter values to bind.
-
-        Returns:
-            Scalar value, or None if no rows returned.
-        """
+        """Execute a query and return the first column of the first row."""
         start_time = time.perf_counter()
-        cursor = None
         try:
-            conn = await self._pool.get_connection()
-            try:
-                conn.timeout = self._query_timeout
-            except Exception:
-                pass
-            cursor = conn.cursor()
-
-            if params:
-                cursor.execute(sql, params)
-            else:
-                cursor.execute(sql)
-
-            row = cursor.fetchone()
+            result = await self._run(sql, params, "scalar")
             duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
-            result = row[0] if row else None
             metrics_service.record_fabric_query(success=True, duration_ms=duration_ms)
-            log.info("scalar_query_executed", has_result=result is not None, duration_ms=duration_ms)
+            log.debug("scalar_query_executed", has_result=result is not None, duration_ms=duration_ms)
             return result
-
-        except (pyodbc.Error, Exception) as exc:
+        except Exception as exc:
             duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
             metrics_service.record_fabric_query(success=False, duration_ms=duration_ms)
             classified = classify_db_error(exc)
@@ -173,44 +165,20 @@ class QueryExecutor:
                 error_type=type(classified).__name__,
                 error=str(exc),
             )
+            if classified is exc:
+                raise
             raise classified from exc
-        finally:
-            if cursor:
-                try:
-                    cursor.close()
-                except Exception:
-                    pass
 
     async def execute_non_query(
         self,
         sql: str,
         params: Optional[Tuple[Any, ...]] = None,
     ) -> int:
-        """Execute an INSERT/UPDATE/DELETE and return rows affected.
-
-        Args:
-            sql: Parameterized SQL statement using ? placeholders.
-            params: Tuple of parameter values to bind.
-
-        Returns:
-            Number of rows affected.
-        """
+        """Execute an INSERT/UPDATE/DELETE and return rows affected (autocommit)."""
         try:
-            conn = await self._pool.get_connection()
-            cursor = conn.cursor()
-
-            if params:
-                cursor.execute(sql, params)
-            else:
-                cursor.execute(sql)
-
-            affected = cursor.rowcount
-            conn.commit()
-            cursor.close()
-
+            affected = await self._run(sql, params, "rowcount")
             log.info("non_query_executed", rows_affected=affected)
             return affected
-
         except pyodbc.Error as exc:
             log.error("non_query_failed", sql=sql[:100], error=str(exc))
             raise

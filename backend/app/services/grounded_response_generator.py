@@ -14,6 +14,7 @@ import structlog
 from app.config import get_settings
 from app.schemas.ai import ExtractedIntent
 from app.services.openai_provider import openai_provider
+from app.utils.district_extractor import canonical_district_name
 
 log = structlog.get_logger()
 
@@ -120,7 +121,32 @@ class GroundedResponseGenerator:
         status_tag = f" [{data_status}]" if data_status in ("LIVE", "CACHED") else ""
         stale_note = " *(Cached observation – may be stale)*" if query_result.get("is_stale") else ""
 
+        has_content = (
+            bool(query_result.get("data"))
+            or bool(query_result.get("rainfall_records"))
+            or bool(query_result.get("comparison_rows"))
+            or bool(query_result.get("rows"))
+            or bool(query_result.get("details"))
+            or bool(query_result.get("quality"))
+            or bool(query_result.get("rankings"))
+            or bool(query_result.get("overview"))
+        )
+        # If a specific district was requested but validation explicitly failed or no data exists
+        if extracted.district and (query_result.get("validation_passed") is False or not has_content):
+            target_name = canonical_district_name(extracted.district) or extracted.district
+            footer = f"\n\n*Data source: None | Status: Unverified | Zero fabricated metrics generated.*"
+            return f"I couldn't retrieve verified weather observations for **{target_name}** at the moment.{footer}", suggestions
+
         if active_provider == "openai":
+            district_constraint = ""
+            if extracted.district:
+                target_name = canonical_district_name(extracted.district)
+                district_constraint = (
+                    f"\n7. STRICT DISTRICT GROUNDING: The user requested '{target_name}'. "
+                    f"You must answer EXCLUSIVELY about '{target_name}'. "
+                    f"Under NO CIRCUMSTANCES mention or substitute another district (such as Ariyalur or Chennai)."
+                )
+
             system_prompt = (
                 "You are the official Tamil Nadu Weather Intelligence AI Agent powered by OpenAI GPT-6 Luna. "
                 "Your answers must be 100% FACTUAL and STRICTLY BASED on the verified Microsoft Fabric data provided below. "
@@ -131,6 +157,7 @@ class GroundedResponseGenerator:
                 "4. If Fabric data is offline or unavailable, clearly state that real-time observation data is currently unavailable from Microsoft Fabric without fabricating synthetic numbers.\n"
                 "5. Answer general meteorological questions accurately and informatively.\n"
                 "6. Maintain a professional, clear, and concise tone."
+                f"{district_constraint}"
             )
 
             user_prompt = (
@@ -292,18 +319,26 @@ class GroundedResponseGenerator:
                 rows = [rows]
             if extracted.district and rows:
                 item = rows[0]
-                lines.append(f"Weather conditions for {item.get('district')}:")
+                target_name = canonical_district_name(extracted.district) or item.get('district')
+                lines.append(f"Weather conditions for {target_name}:")
                 lines.append(f"  - Temperature: {item.get('temperature')}°C (Feels like: {item.get('feels_like')}°C)")
                 lines.append(f"  - Condition: {item.get('condition')}")
                 lines.append(f"  - Humidity: {item.get('humidity')}%")
-                lines.append(f"  - Wind: {item.get('wind_speed')} km/h {item.get('wind_direction', '')}")
+                lines.append(f"  - Wind: {item.get('wind_speed')} km/h {item.get('wind_direction', '')}".strip())
                 lines.append(f"  - Pressure: {item.get('pressure')} hPa")
                 rain_val = item.get('precipitation_mm')
                 lines.append(f"  - Rainfall: {rain_val if rain_val is not None else '0.00'} mm")
+            elif extracted.district and not rows:
+                target_name = canonical_district_name(extracted.district)
+                lines.append(f"No verified meteorological observations could be retrieved from Microsoft Fabric for {target_name}.")
             else:
-                lines.append(f"Retrieved observations for {len(rows)} districts.")
-                sample = rows[0]
-                lines.append(f"Sample ({sample.get('district')}): {sample.get('temperature')}°C, {sample.get('condition')}, Humidity {sample.get('humidity')}%")
+                lines.append(f"Retrieved verified observations across all {len(rows)} Tamil Nadu districts.")
+                temps = [r.get('temperature') for r in rows if r.get('temperature') is not None]
+                if temps:
+                    lines.append(f"  - Statewide Average Temperature: {round(sum(temps)/len(temps), 1)}°C (Max: {max(temps)}°C, Min: {min(temps)}°C)")
+                hums = [r.get('humidity') for r in rows if r.get('humidity') is not None]
+                if hums:
+                    lines.append(f"  - Statewide Mean Relative Humidity: {round(sum(hums)/len(hums), 0):.0f}%")
 
         else:
             lines.append("No specific telemetry records matched the exact filter criteria.")
@@ -580,7 +615,7 @@ class GroundedResponseGenerator:
                     low_t = min(mins) if mins else avg_t
                     lines.append(f"- **Mean Temperature:** {avg_t}°C (Range: {low_t}°C to {high_t}°C)")
                 sample = rows[0]
-                lines.append(f"- **Sample Observation ({sample.get('date')}):** Avg {sample.get('avg_temp')}°C, Max {sample.get('max_temp')}°C, Min {sample.get('min_temp')}°C")
+                lines.append(f"- **Latest Observation ({sample.get('date')}):** Avg {sample.get('avg_temp')}°C, Max {sample.get('max_temp')}°C, Min {sample.get('min_temp')}°C")
             return f"{chr(10).join(lines)}{footer}"
 
         # ---------------------------------------------------------------------
@@ -601,9 +636,44 @@ class GroundedResponseGenerator:
             return f"{chr(10).join(lines)}{footer}"
 
         # ---------------------------------------------------------------------
-        # 8. Statewide Summary & Weather Report Intent
+        # 8. Single District Current or Historical Observation
         # ---------------------------------------------------------------------
-        if extracted.intent in ("statewide_summary", "weather_report") or "overview" in res:
+        if extracted.district:
+            target_name = canonical_district_name(extracted.district) or extracted.district
+            # If validation explicitly failed or no data rows returned
+            if res.get("validation_passed") is False or not res.get("data"):
+                return (
+                    f"I couldn't retrieve verified weather observations for **{target_name}** at the moment.\n\n"
+                    f"Please verify the district name or try again shortly.{footer}"
+                )
+
+            item = res["data"][0]
+            d = target_name
+            t = item.get("temperature")
+            fl = item.get("feels_like")
+            c = item.get("condition")
+            h = item.get("humidity")
+            w = item.get("wind_speed")
+            wdir = item.get("wind_direction", "")
+            r = item.get("precipitation_mm")
+            rain_str = f"{r:.2f} mm" if r is not None else "0.00 mm (No precipitation)"
+
+            lines = [
+                f"**Current weather in {d}:**\n",
+                f"- **Temperature:** {t}°C" + (f" (Feels like {fl}°C)" if fl is not None else ""),
+                f"- **Condition:** {c}",
+                f"- **Humidity:** {h}%",
+                f"- **Wind:** {w} km/h {wdir}".strip(),
+                f"- **Rainfall:** {rain_str}",
+            ]
+            if item.get("pressure"):
+                lines.append(f"- **Pressure:** {item.get('pressure')} hPa")
+            return f"{chr(10).join(lines)}{footer}"
+
+        # ---------------------------------------------------------------------
+        # 9. Statewide Summary & Weather Report Intent (Only if not a single district)
+        # ---------------------------------------------------------------------
+        if (extracted.intent in ("statewide_summary", "weather_report") or "overview" in res) and not extracted.district:
             o = res.get("overview", {})
             dist_rep = o.get("districts_covered", 38)
             avg_t = o.get("avg_temperature")
@@ -628,7 +698,7 @@ class GroundedResponseGenerator:
             return f"{''.join(lines)}{footer}"
 
         # ---------------------------------------------------------------------
-        # 9. Dashboard Request Intent
+        # 10. Dashboard Request Intent
         # ---------------------------------------------------------------------
         if extracted.intent == "dashboard_request":
             lines = [
@@ -642,34 +712,14 @@ class GroundedResponseGenerator:
             ]
             return f"{chr(10).join(lines)}{footer}"
 
-        # ---------------------------------------------------------------------
-        # 10. Single District Current or Historical Observation (Default)
-        # ---------------------------------------------------------------------
-        if extracted.district and "data" in res and res["data"]:
-            item = res["data"][0]
-            d = item.get("district", extracted.district)
-            t = item.get("temperature")
-            fl = item.get("feels_like")
-            c = item.get("condition")
-            h = item.get("humidity")
-            w = item.get("wind_speed")
-            wdir = item.get("wind_direction", "")
-            r = item.get("precipitation_mm")
-            rain_str = f"{r:.2f} mm" if r is not None else "0.00 mm (No precipitation)"
-
-            lines = [
-                f"**Current weather in {d}:**\n",
-                f"- **Temperature:** {t}°C (Feels like {fl}°C)",
-                f"- **Condition:** {c}",
-                f"- **Humidity:** {h}%",
-                f"- **Wind:** {w} km/h {wdir}".strip(),
-                f"- **Rainfall:** {rain_str}",
-            ]
-            if item.get("pressure"):
-                lines.append(f"- **Pressure:** {item.get('pressure')} hPa")
-            return f"{chr(10).join(lines)}{footer}"
-
         # Generic fallback based on formatted facts
+        if extracted.district:
+            target_name = canonical_district_name(extracted.district) or extracted.district
+            return (
+                f"**Verified weather intelligence for {target_name}:**\n\n"
+                f"{facts}{footer}"
+            )
+
         return (
             f"Here is the verified weather intelligence for Tamil Nadu:\n\n"
             f"{facts}{footer}"

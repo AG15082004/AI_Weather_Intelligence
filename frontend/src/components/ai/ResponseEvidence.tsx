@@ -6,6 +6,7 @@ interface ResponseEvidenceProps {
   timestamp?: string | null;
   intent?: string | null;
   district?: string | null;
+  validationPassed?: boolean;
 }
 
 export function ResponseEvidence({
@@ -13,6 +14,7 @@ export function ResponseEvidence({
   timestamp,
   intent,
   district,
+  validationPassed,
 }: ResponseEvidenceProps) {
   const [isOpen, setIsOpen] = useState(false);
 
@@ -37,7 +39,7 @@ export function ResponseEvidence({
         )}
         <Database className="size-3 text-blue-600" />
         <span>Verified Data Grounding & Provenance</span>
-        {isFabricSource && (
+        {isFabricSource && validationPassed !== false && (
           <span className="ml-1 inline-flex items-center gap-1 rounded bg-blue-50 px-1.5 py-0.2 text-[10px] font-semibold text-blue-700">
             Fabric Verified
           </span>

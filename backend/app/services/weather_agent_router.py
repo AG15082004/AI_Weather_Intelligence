@@ -17,6 +17,8 @@ from app.schemas.ai import (
     ExtractedIntent,
 )
 from app.services.weather_service import WeatherService
+from app.services.fabric_data_validator import validate_district_query_result
+from app.utils.district_extractor import canonical_district_name, to_fabric_district_name
 from app.utils.date_utils import (
     get_ist_today,
     get_ist_yesterday,
@@ -71,7 +73,13 @@ class WeatherAgentRouter:
         # 2. District Comparison Intent (2 or more districts)
         # ---------------------------------------------------------------------
         if intent == "district_comparison" or len(districts) >= 2:
-            return await self._handle_district_comparison(extracted)
+            res = await self._handle_district_comparison(extracted)
+            return validate_district_query_result(
+                requested_district=district,
+                canonical_district=None,
+                query_result=res,
+                expected_districts=districts,
+            )
 
         # ---------------------------------------------------------------------
         # 3. Date Comparison Intent (Today vs Yesterday, etc.)
@@ -83,30 +91,56 @@ class WeatherAgentRouter:
         # 4. Air Quality Analysis
         # ---------------------------------------------------------------------
         if intent == "air_quality_analysis" or metric == "air_quality":
-            return await self._handle_air_quality(district)
+            res = await self._handle_air_quality(district)
+            if district:
+                res = validate_district_query_result(
+                    requested_district=district,
+                    canonical_district=canonical_district_name(district),
+                    query_result=res,
+                )
+            return res
 
         # ---------------------------------------------------------------------
         # 5. Rainfall Analysis
         # ---------------------------------------------------------------------
         if intent == "rainfall_analysis" or metric == "rainfall":
-            return await self._handle_rainfall(extracted)
+            res = await self._handle_rainfall(extracted)
+            if district:
+                res = validate_district_query_result(
+                    requested_district=district,
+                    canonical_district=canonical_district_name(district),
+                    query_result=res,
+                )
+            return res
 
         # ---------------------------------------------------------------------
         # 6. Temperature Analysis / Weather Trend
         # ---------------------------------------------------------------------
         if intent in ("temperature_analysis", "weather_trend") or (metric == "temperature" and date_range.is_explicit and date_range.preset != "today"):
-            return await self._handle_temperature_and_trend(extracted)
+            res = await self._handle_temperature_and_trend(extracted)
+            if district:
+                res = validate_district_query_result(
+                    requested_district=district,
+                    canonical_district=canonical_district_name(district),
+                    query_result=res,
+                )
+            return res
 
         # ---------------------------------------------------------------------
         # 7. District Intelligence (Profile, Elevation, Coordinates)
         # ---------------------------------------------------------------------
         if intent == "district_intelligence":
-            return await self._handle_district_intelligence(district)
+            res = await self._handle_district_intelligence(district)
+            return validate_district_query_result(
+                requested_district=district,
+                canonical_district=canonical_district_name(district),
+                query_result=res,
+            )
 
         # ---------------------------------------------------------------------
         # 8. Statewide Summary / Weather Report
         # ---------------------------------------------------------------------
-        if intent in ("statewide_summary", "weather_report"):
+        if intent == "statewide_summary" or (intent == "weather_report" and not district):
             return await self._handle_statewide_summary(extracted)
 
         # ---------------------------------------------------------------------
@@ -124,7 +158,17 @@ class WeatherAgentRouter:
         # ---------------------------------------------------------------------
         # 10. Current / Historical Weather Single District (Default)
         # ---------------------------------------------------------------------
-        return await self._handle_current_or_historical(district, target_date, is_today)
+        res = await self._handle_current_or_historical(district, target_date, is_today)
+
+        # Strictly validate returned district data before sending to response generation
+        canonical_dist = canonical_district_name(district) if district else None
+        res = validate_district_query_result(
+            requested_district=district,
+            canonical_district=canonical_dist,
+            query_result=res,
+            expected_districts=districts if len(districts) >= 2 else None,
+        )
+        return res
 
     # =========================================================================
     # Internal Handlers
@@ -699,8 +743,17 @@ class WeatherAgentRouter:
                 districts = ["Chennai", "Coimbatore", "Madurai", "Salem"]
         today = get_ist_today()
 
-        # Query latest weather for these districts
-        placeholders = ", ".join(["?"] * len(districts))
+        # Query latest weather for these districts (including Fabric-specific naming)
+        query_districts: List[str] = []
+        for d in districts:
+            c = canonical_district_name(d) or d
+            if c not in query_districts:
+                query_districts.append(c)
+            f = to_fabric_district_name(c)
+            if f and f not in query_districts:
+                query_districts.append(f)
+
+        placeholders = ", ".join(["?"] * len(query_districts))
         sql = f"""
             SELECT 
                 district_name as district,
@@ -715,7 +768,7 @@ class WeatherAgentRouter:
             WHERE district_name IN ({placeholders})
             ORDER BY district_name ASC
         """
-        rows = await self.qe.execute_query(sql, tuple(districts))
+        rows = await self.qe.execute_query(sql, tuple(query_districts))
 
         evidence = []
         for r in rows:
@@ -887,6 +940,7 @@ class WeatherAgentRouter:
             "source": "Microsoft Fabric Lakehouse [dbo].[gold_district_rainfall_analytics]",
             "district": district or "Statewide",
             "date_range": f"{date_range.start_date} to {date_range.end_date}",
+            "data": rows,
             "rainfall_records": rows[:10],
             "total_records": len(rows),
             "quality": quality,

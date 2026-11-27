@@ -13,15 +13,13 @@ import {
   Thermometer,
   Wind,
   Calendar,
-  Database,
 } from "lucide-react";
 import { getCurrentWeather } from "@/api/endpoints";
 import { useApi } from "@/hooks/useApi";
-import { getSampleCurrentWeather } from "@/lib/sampleData";
 import { getIstTodayStr, getPresetDateRange } from "@/lib/dateUtils";
+import { canonicalDistrictName, isSameDistrict } from "@/lib/districts";
 import { DistrictFilter } from "@/components/common/DistrictFilter";
-import { LoadingSkeleton } from "@/components/common/LoadingSkeleton";
-import { ErrorState } from "@/components/common/ErrorState";
+import { AsyncSection } from "@/components/common/AsyncSection";
 import { EmptyState } from "@/components/common/EmptyState";
 import { FabricStatusBanner } from "@/components/common/FabricStatusBanner";
 import { DataTable, type DataTableColumn } from "@/components/common/DataTable";
@@ -119,7 +117,6 @@ export function CurrentWeather() {
   const [district, setDistrict] = useState("all");
   const [search, setSearch] = useState("");
   const [viewMode, setViewMode] = useState<"cards" | "table">("cards");
-  const [previewSample, setPreviewSample] = useState(false);
 
   const isAll = !selectedDate;
   const isToday = selectedDate === todayIst;
@@ -138,35 +135,26 @@ export function CurrentWeather() {
   );
 
   const activeCards: CurrentWeatherType[] = useMemo(() => {
-    const source = previewSample
-      ? getSampleCurrentWeather()
-      : response?.data ?? [];
+    const source = response?.data ?? [];
 
     return source.filter((item) => {
-      if (district !== "all" && item.district !== district) return false;
-      if (
-        search.trim() &&
-        !item.district.toLowerCase().includes(search.trim().toLowerCase())
-      ) {
-        return false;
+      if (district !== "all" && !isSameDistrict(item.district, district)) return false;
+      if (search.trim()) {
+        const q = search.trim().toLowerCase();
+        const dLower = item.district.toLowerCase();
+        const canon = canonicalDistrictName(item.district).toLowerCase();
+        const matches =
+          dLower.includes(q) ||
+          canon.includes(q) ||
+          (item.district === "Kancheepuram" && (q.includes("kanchi") || "kanchipuram".includes(q))) ||
+          (item.district === "Kanniyakumari" && (q.includes("kanya") || "kanyakumari".includes(q)));
+        if (!matches) return false;
       }
       return true;
     });
-  }, [previewSample, response?.data, district, search]);
+  }, [response?.data, district, search]);
 
-  if (loading && !previewSample) {
-    return <LoadingSkeleton variant="cards" count={8} />;
-  }
-
-  if (error && !previewSample) {
-    return (
-      <ErrorState
-        message={error}
-        onRetry={() => void refetch()}
-        onUseSample={() => setPreviewSample(true)}
-      />
-    );
-  }
+  const windowLabel = isAll ? "Latest" : isToday ? "Today" : isYesterday ? "Yesterday" : selectedDate;
 
   return (
     <div className="space-y-5">
@@ -230,30 +218,6 @@ export function CurrentWeather() {
             />
           </div>
         </div>
-
-        {/* Source and Data Quality Notice */}
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-slate-50 px-3 py-2 text-xs text-slate-600 border border-slate-100">
-          <div className="flex items-center gap-2">
-            <Database className="size-4 text-sky-600" />
-            <span>
-              <strong>Data Source: </strong>
-              {isAll || isToday ? (
-                <span>
-                  Microsoft Fabric Lakehouse <code className="text-slate-800 font-semibold">[dbo].[gold_current_weather_latest]</code> (Live telemetry across all 38 districts)
-                </span>
-              ) : (
-                <span>
-                  Microsoft Fabric Lakehouse <code className="text-slate-800 font-semibold">[dbo].[silver_weather_current]</code> (Actual observation runs on {selectedDate})
-                </span>
-              )}
-            </span>
-          </div>
-
-          <span className="inline-flex items-center gap-1 rounded bg-sky-100 px-2 py-0.5 text-[11px] font-semibold text-sky-800">
-            <Clock className="size-3" />
-            Asia/Kolkata (IST)
-          </span>
-        </div>
       </div>
 
       {/* Filter and View Toggle */}
@@ -295,25 +259,33 @@ export function CurrentWeather() {
       </div>
 
       <FabricStatusBanner
-        status={response?.status}
-        isPreviewMode={previewSample}
-        onTogglePreview={() => setPreviewSample((prev) => !prev)}
+        status={response?.data_status || response?.status}
+        isStale={response?.is_stale}
         onRefresh={() => void refetch()}
       />
 
+      <AsyncSection
+        loading={loading}
+        error={error}
+        hasData={Boolean(response)}
+        onRetry={() => void refetch()}
+      >
       {activeCards.length === 0 ? (
         <EmptyState
           icon={Sun}
-          title={`No Observations for ${selectedDate}`}
-          message="No telemetry records exist in Fabric silver_weather_current for this date. Historical hourly ingestion was initialized recently."
-          actionLabel="View Today's Telemetry"
-          onAction={() => setSelectedDate(todayIst)}
+          title={`No observations for ${windowLabel.toLowerCase()}`}
+          message="No district observations were recorded for this date. Try the latest snapshot or another date."
+          actionLabel="Show latest snapshot"
+          onAction={() => {
+            setSelectedDate("");
+            setSearch("");
+          }}
         />
       ) : viewMode === "table" ? (
         <Card className="bg-white shadow-xs">
           <CardHeader className="border-b border-slate-100 pb-3">
             <CardTitle className="text-base font-semibold text-slate-900">
-              Observations Log — {selectedDate} ({activeCards.length} Districts Reporting)
+              Observations — {windowLabel} ({activeCards.length} districts)
             </CardTitle>
           </CardHeader>
           <CardContent className="pt-4">
@@ -408,6 +380,7 @@ export function CurrentWeather() {
           ))}
         </div>
       )}
+      </AsyncSection>
     </div>
   );
 }

@@ -1,6 +1,6 @@
 # 🌦️ Tamil Nadu Weather Intelligence Platform
 
-A full-stack weather analytics and AI intelligence platform for all **38 districts** of Tamil Nadu, India. Built with React, FastAPI, Microsoft Fabric Lakehouse, and OpenAI GPT-6 Luna — delivering real-time weather insights, historical analytics, air quality monitoring, and an AI-driven dashboard builder.
+A full-stack weather analytics and AI intelligence platform for all **38 districts** of Tamil Nadu, India. Built with React, FastAPI, Microsoft Fabric Lakehouse, and OpenAI GPT-6 Luna — delivering real-time weather insights, historical analytics, air quality monitoring, and conversational meteorological intelligence.
 
 ---
 
@@ -37,7 +37,7 @@ A full-stack weather analytics and AI intelligence platform for all **38 distric
 - **Frontend (port 5173)** — Single-page React application providing interactive dashboards, charts, and an AI chat interface. Proxies `/api` requests to the backend.
 - **Backend (port 8000)** — FastAPI REST API handling data retrieval, analytics aggregation, and AI orchestration.
 - **Data Platform** — Microsoft Fabric Lakehouse (`lh_tn_weather_intelligence`) accessed via ODBC Driver 18 with Entra ID authentication.
-- **AI Engine** — OpenAI GPT-6 Luna using the official Responses API for data-grounded natural-language weather queries and AI-driven dashboard generation.
+- **AI Engine** — OpenAI GPT-6 Luna using the official Responses API for data-grounded natural-language weather queries across all 38 districts.
 
 ---
 
@@ -51,8 +51,8 @@ A full-stack weather analytics and AI intelligence platform for all **38 distric
 | 4   | **District Intelligence**  | Deep-dive analytics for each of the 38 districts                         |
 | 5   | **Current Weather**        | Live weather conditions — temperature, humidity, wind, pressure           |
 | 6   | **Air Quality Monitoring** | AQI, PM2.5, PM10 and pollutant-level dashboards                          |
-| 7   | **AI Weather Assistant**   | Chat-based natural-language weather queries powered by GPT-6 Luna         |
-| 8   | **AI Dashboard Builder**   | Describe a dashboard in plain English — the AI builds it for you          |
+| 7   | **Historical Analytics**   | Multi-month climate trends and deep historical exploration                |
+| 8   | **AI Weather Assistant**   | Chat-based natural-language weather queries powered by GPT-6 Luna         |
 
 ---
 
@@ -109,6 +109,17 @@ npm run dev
 
 The app will be available at **http://localhost:5173**.
 
+### Run everything with one command
+
+All local services are defined in [`services.yaml`](services.yaml). After the one-time setup above (backend `venv` created in `backend/venv` with requirements installed), run from the repository root:
+
+```bash
+npm run setup   # first time only: installs root + frontend Node dependencies
+npm run dev     # starts backend (http://localhost:8000) and frontend (http://localhost:5173)
+```
+
+Logs from each service are prefixed (`[backend ]`, `[frontend]`). Press **Ctrl+C** to stop all services; if any one service crashes, the others are stopped too. To add or change a service, edit `services.yaml`.
+
 ### 4. Configuration
 
 Set these variables in `backend/.env`:
@@ -152,8 +163,6 @@ Once the backend is running, full interactive documentation is available at:
 | GET    | `/api/air-quality/{district}`       | AQI for a specific district              |
 | POST   | `/api/ai/chat`                       | AI weather assistant chat                |
 | POST   | `/api/ai/intent`                     | Detect user intent from query            |
-| POST   | `/api/dashboard-builder/generate`   | Generate an AI-built dashboard           |
-| GET    | `/api/dashboard-builder/`           | List saved dashboards                    |
 
 ---
 
@@ -180,7 +189,8 @@ TN_Weather_Api/
 │       │   ├── current_weather.py
 │       │   ├── air_quality.py
 │       │   ├── ai.py
-│       │   └── dashboard_builder.py
+│       │   ├── historical.py
+│       │   └── monitoring.py
 │       ├── services/
 │       │   ├── __init__.py
 │       │   ├── fabric_connection.py
@@ -188,20 +198,17 @@ TN_Weather_Api/
 │       │   ├── weather_service.py
 │       │   ├── analytics_service.py
 │       │   ├── ai_service.py
-│       │   └── dashboard_service.py
-│       ├── database/
-│       │   ├── __init__.py
-│       │   ├── connection.py       # ODBC connection pool
-│       │   └── query_executor.py   # Parameterized SQL execution
+│       │   ├── openai_provider.py
+│       │   └── metrics_service.py
 │       ├── schemas/
 │       │   ├── __init__.py
 │       │   ├── weather.py
 │       │   ├── analytics.py
-│       │   └── dashboard.py
+│       │   └── ai.py
 │       └── utils/
 │           ├── __init__.py
 │           ├── security.py         # Input sanitization
-│           └── cache.py            # TTL cache decorator
+│           └── date_extractor.py
 │
 └── frontend/
     ├── index.html
@@ -221,7 +228,7 @@ TN_Weather_Api/
         │   └── charts/
         │       ├── TemperatureChart.tsx
         │       ├── RainfallChart.tsx
-        │       └── AQIChart.tsx
+        │       └── ComparisonChart.tsx
         ├── pages/
         │   ├── WeatherOverview.tsx
         │   ├── TemperatureAnalytics.tsx
@@ -229,16 +236,15 @@ TN_Weather_Api/
         │   ├── DistrictIntelligence.tsx
         │   ├── CurrentWeather.tsx
         │   ├── AirQuality.tsx
-        │   ├── AIAssistant.tsx
-        │   └── DashboardBuilder.tsx
-        ├── services/
-        │   └── api.ts              # Axios API client
-        ├── hooks/
-        │   └── useWeatherData.ts
+        │   ├── HistoricalAnalytics.tsx
+        │   └── AIAssistant.tsx
+        ├── api/
+        │   └── endpoints.ts        # Axios API client
         ├── types/
-        │   └── weather.ts
+        │   └── index.ts
         └── lib/
-            └── utils.ts
+            ├── dateUtils.ts
+            └── districts.ts
 ```
 
 ---

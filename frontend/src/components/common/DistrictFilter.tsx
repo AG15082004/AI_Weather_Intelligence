@@ -7,7 +7,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { TAMIL_NADU_DISTRICTS } from "@/lib/districts";
+import { TAMIL_NADU_DISTRICTS, isSameDistrict } from "@/lib/districts";
 import { cn } from "@/lib/utils";
 
 export { TAMIL_NADU_DISTRICTS };
@@ -29,6 +29,14 @@ export function DistrictFilter({
   placeholder = "Select district",
   className,
 }: DistrictFilterProps) {
+  const normalizedValue = useMemo(() => {
+    if (!value || value === "all") return value;
+    for (const d of TAMIL_NADU_DISTRICTS) {
+      if (isSameDistrict(d, value)) return d;
+    }
+    return value;
+  }, [value]);
+
   const items = useMemo(() => {
     const map: Record<string, string> = {};
     if (includeAll) {
@@ -43,7 +51,7 @@ export function DistrictFilter({
   return (
     <div className={cn("flex items-center gap-2", className)}>
       <Select
-        value={value}
+        value={normalizedValue}
         onValueChange={(next) => {
           if (next != null) onChange(next);
         }}

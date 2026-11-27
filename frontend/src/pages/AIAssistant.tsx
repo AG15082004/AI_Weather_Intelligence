@@ -107,6 +107,8 @@ export function AIAssistant() {
         applied_filters: res.applied_filters,
         observation_timestamp: res.observation_timestamp,
         chart: res.chart,
+        validation_passed: res.validation_passed,
+        request_id: res.request_id,
         follow_up_suggestions: res.follow_up_suggestions,
       };
 

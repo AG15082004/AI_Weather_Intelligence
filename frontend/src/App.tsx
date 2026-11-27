@@ -2,7 +2,7 @@ import { Suspense, lazy } from "react";
 import { Navigate, Route, Routes } from "react-router-dom";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { AppLayout } from "@/components/layout/AppLayout";
-import { LoadingSkeleton } from "@/components/common/LoadingSkeleton";
+import { LoadingSpinner } from "@/components/common/LoadingSpinner";
 import { ErrorBoundary } from "@/components/common/ErrorBoundary";
 
 // Route-level lazy loading for performance and bundle splitting
@@ -40,18 +40,13 @@ const HistoricalAnalytics = lazy(() =>
 const AIAssistant = lazy(() =>
   import("@/pages/AIAssistant").then((m) => ({ default: m.AIAssistant }))
 );
-const DashboardBuilder = lazy(() =>
-  import("@/pages/DashboardBuilder").then((m) => ({
-    default: m.DashboardBuilder,
-  }))
-);
 
 export function App() {
   return (
     <TooltipProvider>
       <ErrorBoundary>
         <AppLayout>
-          <Suspense fallback={<LoadingSkeleton variant="page" count={6} />}>
+          <Suspense fallback={<LoadingSpinner label="Loading…" minHeight={480} />}>
             <Routes>
               <Route path="/" element={<WeatherOverview />} />
               <Route path="/temperature" element={<TemperatureAnalytics />} />
@@ -62,7 +57,7 @@ export function App() {
               <Route path="/historical" element={<HistoricalAnalytics />} />
               <Route path="/analytics" element={<Navigate to="/historical" replace />} />
               <Route path="/ai-assistant" element={<AIAssistant />} />
-              <Route path="/dashboard-builder" element={<DashboardBuilder />} />
+              <Route path="/dashboard-builder" element={<Navigate to="/" replace />} />
               <Route path="*" element={<Navigate to="/" replace />} />
             </Routes>
           </Suspense>

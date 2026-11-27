@@ -1,72 +1,49 @@
-import { Database, RefreshCw, Sparkles } from "lucide-react";
+import { AlertTriangle, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/badge";
 
 interface FabricStatusBannerProps {
   status?: string;
-  isPreviewMode: boolean;
-  onTogglePreview: () => void;
+  isStale?: boolean;
   onRefresh?: () => void;
 }
 
-export function FabricStatusBanner({
-  status,
-  isPreviewMode,
-  onTogglePreview,
-  onRefresh,
-}: FabricStatusBannerProps) {
-  const isPending =
-    !status || status.toLowerCase().includes("pending");
+/**
+ * Shown only when something needs the user's attention: the data source is
+ * unreachable or the data being displayed is stale. Normal cached responses
+ * are an implementation detail and show nothing.
+ */
+export function FabricStatusBanner({ status, isStale, onRefresh }: FabricStatusBannerProps) {
+  const normStatus = (status || "").toUpperCase();
+  const isUnavailable = ["UNAVAILABLE", "OFFLINE", "ERROR"].includes(normStatus);
+  const isDegraded = isStale || ["STALE", "FALLBACK"].includes(normStatus);
 
-  if (!isPending && !isPreviewMode) {
-    return null;
-  }
+  if (!isUnavailable && !isDegraded) return null;
+
+  const message = isUnavailable
+    ? "The weather data source is currently unreachable. Figures may be missing until the connection is restored."
+    : "Showing the most recent saved data while the live data source is unavailable.";
 
   return (
-    <div className="flex flex-col gap-3 rounded-xl border border-blue-200/80 bg-blue-50/70 px-4 py-3 text-sm sm:flex-row sm:items-center sm:justify-between">
-      <div className="flex items-start gap-2.5 sm:items-center">
-        <Database className="mt-0.5 size-4 shrink-0 text-blue-600 sm:mt-0" />
-        <div className="flex flex-wrap items-center gap-2">
-          <Badge
-            variant="secondary"
-            className={
-              isPreviewMode
-                ? "bg-amber-100 text-amber-800"
-                : "bg-blue-100 text-blue-800"
-            }
-          >
-            {isPreviewMode ? "Sample Preview Active" : status || "Pending Fabric Connection"}
-          </Badge>
-          <span className="text-xs text-slate-600">
-            {isPreviewMode
-              ? "Displaying representative Tamil Nadu meteorological baseline across 38 districts."
-              : "Backend API connected; awaiting live Microsoft Fabric Lakehouse queries."}
-          </span>
-        </div>
+    <div
+      role="alert"
+      className={`flex flex-col gap-3 rounded-xl border px-4 py-3 text-sm sm:flex-row sm:items-center sm:justify-between ${
+        isUnavailable
+          ? "border-rose-200 bg-rose-50 text-rose-900"
+          : "border-amber-200 bg-amber-50 text-amber-900"
+      }`}
+    >
+      <div className="flex items-center gap-2.5">
+        <AlertTriangle
+          className={`size-4 shrink-0 ${isUnavailable ? "text-rose-600" : "text-amber-600"}`}
+        />
+        <span className="text-xs">{message}</span>
       </div>
-
-      <div className="flex shrink-0 items-center gap-2">
-        {onRefresh && (
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={onRefresh}
-            className="h-8 gap-1.5 bg-white text-xs"
-          >
-            <RefreshCw className="size-3.5" />
-            Refresh
-          </Button>
-        )}
-        <Button
-          variant={isPreviewMode ? "outline" : "default"}
-          size="sm"
-          onClick={onTogglePreview}
-          className="h-8 gap-1.5 text-xs"
-        >
-          <Sparkles className="size-3.5" />
-          {isPreviewMode ? "Use Live API" : "Preview Sample Data"}
+      {onRefresh && (
+        <Button variant="outline" size="sm" onClick={onRefresh} className="h-8 shrink-0 gap-1.5 bg-white text-xs">
+          <RefreshCw className="size-3.5" />
+          Retry
         </Button>
-      </div>
+      )}
     </div>
   );
 }

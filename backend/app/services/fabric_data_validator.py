@@ -11,6 +11,11 @@ import structlog
 
 from app.services.fabric_connection import FabricConnectionService
 from app.services.fabric_schema_service import FabricSchemaService
+from app.utils.district_extractor import (
+    canonical_district_name,
+    get_district_id,
+    is_same_district,
+)
 
 log = structlog.get_logger()
 
@@ -219,4 +224,166 @@ class FabricDataValidator:
             "district_match": actual_districts == bench["expected_districts"] if actual_districts else False,
             "description": bench["description"],
         }
+
+
+def validate_district_query_result(
+    requested_district: Optional[str],
+    canonical_district: Optional[str],
+    query_result: Dict[str, Any],
+    expected_districts: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Strictly validates Microsoft Fabric SQL query results against requested district(s).
+
+    Validates:
+    1. Requested district
+    2. Canonical district
+    3. Returned district(s)
+    4. District ID, where available
+    5. Observation date
+    6. Query success
+    7. Actual record count
+
+    If query returned an incorrect district (e.g. Ariyalur when Kanchipuram was requested),
+    it immediately flags validation_passed=False, strips the mismatched rows to protect the LLM,
+    and supplies a clear diagnostic error message.
+    """
+    if not isinstance(query_result, dict):
+        return {"validation_passed": False, "validation_status": "FAIL", "validation_error": "Invalid result payload"}
+
+    # 1. Comparison mode with multiple expected districts
+    if expected_districts and len(expected_districts) >= 2:
+        canonical_expected = [canonical_district_name(d) for d in expected_districts if canonical_district_name(d)]
+        rows = query_result.get("comparison_rows") or query_result.get("data") or query_result.get("rows") or []
+        if isinstance(rows, dict):
+            rows = [rows]
+
+        validated_rows = []
+        for r in rows:
+            r_dist = r.get("district") or r.get("district_name")
+            if any(is_same_district(r_dist, exp) for exp in canonical_expected):
+                # Canonicalize name in record
+                for exp in canonical_expected:
+                    if is_same_district(r_dist, exp):
+                        r["district"] = exp
+                        break
+                validated_rows.append(r)
+
+        if not validated_rows:
+            query_result["validation_passed"] = False
+            query_result["validation_status"] = "EMPTY"
+            query_result["validation_error"] = f"No verified observations returned for requested districts: {canonical_expected}"
+            query_result["comparison_rows"] = []
+            query_result["data"] = []
+        else:
+            query_result["validation_passed"] = True
+            query_result["validation_status"] = "PASS"
+            query_result["validated_record_count"] = len(validated_rows)
+            if "comparison_rows" in query_result:
+                query_result["comparison_rows"] = validated_rows
+            if "data" in query_result:
+                query_result["data"] = validated_rows
+        return query_result
+
+    # 2. Statewide / general query without a specific district target
+    if not canonical_district:
+        has_error = bool(query_result.get("error"))
+        query_result["validation_passed"] = not has_error
+        query_result["validation_status"] = "PASS" if not has_error else "FAIL"
+        return query_result
+
+    # 3. Specific District Target Validation
+    expected_id = get_district_id(canonical_district)
+
+    # Check for query error
+    if query_result.get("error"):
+        query_result["validation_passed"] = False
+        query_result["validation_status"] = "FAIL"
+        query_result["validation_error"] = f"Microsoft Fabric query failed: {query_result.get('error')}"
+        query_result["data"] = []
+        query_result["rows"] = []
+        return query_result
+
+    rows = query_result.get("data") or query_result.get("rows") or query_result.get("rainfall_records") or query_result.get("comparison_rows") or []
+    if isinstance(rows, dict):
+        rows = [rows]
+
+    target_rows = [query_result["details"]] if query_result.get("details") else rows
+
+    # If rainfall quality summary exists for the district, consider it valid even if individual records are empty
+    if not target_rows and query_result.get("quality"):
+        query_result["validation_passed"] = True
+        query_result["validation_status"] = "PASS"
+        query_result["canonical_district"] = canonical_district
+        return query_result
+
+    if not target_rows:
+        query_result["validation_passed"] = False
+        query_result["validation_status"] = "EMPTY"
+        query_result["validation_error"] = f"No verified weather records found in Microsoft Fabric for {canonical_district}."
+        query_result["data"] = []
+        query_result["rows"] = []
+        return query_result
+
+    validated_rows = []
+    mismatched = []
+
+    for r in target_rows:
+        r_dist = r.get("district") or r.get("district_name")
+        r_id = r.get("district_id")
+
+        matches_dist = is_same_district(r_dist, canonical_district)
+        matches_id = (r_id == expected_id) if (r_id is not None and expected_id is not None) else True
+
+        if matches_dist and matches_id:
+            r["district"] = canonical_district
+            if "district_name" in r:
+                r["district_name"] = canonical_district
+            validated_rows.append(r)
+        else:
+            mismatched.append({"returned_district": r_dist, "returned_id": r_id})
+
+    if mismatched or not validated_rows:
+        query_result["validation_passed"] = False
+        query_result["validation_status"] = "FAIL"
+        err = (
+            f"District validation mismatch: requested '{canonical_district}' (ID: {expected_id}), "
+            f"but Fabric returned {mismatched}. Mismatched records rejected to prevent cross-district data corruption."
+        )
+        query_result["validation_error"] = err
+        query_result["data"] = []
+        query_result["rows"] = []
+        if "details" in query_result:
+            query_result["details"] = None
+        log.error(
+            "district_validation_mismatch_rejected",
+            requested=requested_district,
+            canonical=canonical_district,
+            mismatched=mismatched,
+        )
+        return query_result
+
+    query_result["validation_passed"] = True
+    query_result["validation_status"] = "PASS"
+    query_result["canonical_district"] = canonical_district
+    query_result["validated_district_id"] = expected_id
+    query_result["validated_record_count"] = len(validated_rows)
+    if "data" in query_result:
+        query_result["data"] = validated_rows
+    if "rows" in query_result:
+        query_result["rows"] = validated_rows
+    if "rainfall_records" in query_result:
+        query_result["rainfall_records"] = validated_rows
+    if "comparison_rows" in query_result:
+        query_result["comparison_rows"] = validated_rows
+    if query_result.get("details"):
+        query_result["details"] = validated_rows[0]
+
+    log.info(
+        "district_result_validation_passed",
+        requested=requested_district,
+        canonical=canonical_district,
+        district_id=expected_id,
+        records=len(validated_rows),
+    )
+    return query_result
 

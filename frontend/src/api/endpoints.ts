@@ -5,8 +5,6 @@ import type {
   ChatResponse,
   ChartSpec,
   CurrentWeather,
-  DashboardSpec,
-  DashboardWidget,
   DataReliabilityMetadata,
   DataStatus,
   DateRangeParams,
@@ -166,38 +164,6 @@ function normalizeAirQualityRow(row: RawRecord): AirQuality {
       row.last_updated ?? row.last_updated_epoch,
       new Date().toISOString()
     ),
-  };
-}
-
-function normalizeWidget(raw: RawRecord): DashboardWidget {
-  const typeStr = toStr(raw.type, "kpi");
-  const validTypes = [
-    "kpi",
-    "stat_card",
-    "chart",
-    "line_chart",
-    "bar_chart",
-    "pie_chart",
-    "table",
-    "map",
-    "heatmap",
-    "gauge",
-  ] as const;
-  const widgetType = (
-    validTypes.includes(typeStr as (typeof validTypes)[number])
-      ? typeStr
-      : "kpi"
-  ) as DashboardWidget["type"];
-
-  return {
-    type: widgetType,
-    title: toStr(raw.title ?? raw.label ?? raw.metric, "Metric"),
-    metric: raw.metric ? toStr(raw.metric) : undefined,
-    config:
-      raw.config && typeof raw.config === "object"
-        ? (raw.config as Record<string, unknown>)
-        : { metric: raw.metric },
-    data: raw.data,
   };
 }
 
@@ -471,45 +437,6 @@ export async function clearChatSession(conversationId: string): Promise<void> {
   } catch {
     // Graceful ignore
   }
-}
-
-export async function generateDashboard(
-  request: string | { prompt: string; districts?: string[] }
-): Promise<DashboardSpec> {
-  const body =
-    typeof request === "string" ? { prompt: request } : request;
-  const res = await apiClient.post<RawRecord>("/api/dashboard/generate", body);
-  const raw = res.data || {};
-  return {
-    id: raw.id ? toStr(raw.id) : undefined,
-    title: toStr(raw.title ?? raw.name, "Custom Weather Dashboard"),
-    description: toStr(raw.description, body.prompt),
-    districts: Array.isArray(raw.districts)
-      ? (raw.districts as string[])
-      : [],
-    widgets: Array.isArray(raw.widgets)
-      ? (raw.widgets as RawRecord[]).map(normalizeWidget)
-      : [],
-    generated: Boolean(raw.generated),
-    fallback: Boolean(raw.fallback),
-    error: raw.error ? toStr(raw.error) : null,
-  };
-}
-
-export async function getDashboardPresets(): Promise<DashboardSpec[]> {
-  const res = await apiClient.get<RawRecord[]>("/api/dashboard/presets");
-  const list = Array.isArray(res.data) ? res.data : [];
-  return list.map((raw) => ({
-    id: raw.id ? toStr(raw.id) : undefined,
-    title: toStr(raw.title ?? raw.name, "Preset Dashboard"),
-    description: toStr(raw.description),
-    districts: Array.isArray(raw.districts)
-      ? (raw.districts as string[])
-      : [],
-    widgets: Array.isArray(raw.widgets)
-      ? (raw.widgets as RawRecord[]).map(normalizeWidget)
-      : [],
-  }));
 }
 
 export interface OperationalStatus {

@@ -90,6 +90,11 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("FABRIC_QUERY_TIMEOUT"),
         description="Fabric SQL query execution timeout in seconds",
     )
+    fabric_pool_size: int = Field(
+        default=4,
+        validation_alias=AliasChoices("FABRIC_POOL_SIZE"),
+        description="Maximum number of concurrent pooled Fabric SQL connections",
+    )
     fabric_max_retries: int = Field(
         default=2,
         validation_alias=AliasChoices("FABRIC_MAX_RETRIES"),

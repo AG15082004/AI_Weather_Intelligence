@@ -13,8 +13,7 @@ import { ChartCard } from "@/components/common/ChartCard";
 import { DataTable, type DataTableColumn } from "@/components/common/DataTable";
 import { DistrictFilter } from "@/components/common/DistrictFilter";
 import { DateRangeFilter } from "@/components/common/DateRangeFilter";
-import { LoadingSkeleton } from "@/components/common/LoadingSkeleton";
-import { ErrorState } from "@/components/common/ErrorState";
+import { AsyncSection } from "@/components/common/AsyncSection";
 import { EmptyState } from "@/components/common/EmptyState";
 import { FabricStatusBanner } from "@/components/common/FabricStatusBanner";
 import { TemperatureChart } from "@/components/charts/TemperatureChart";
@@ -58,7 +57,6 @@ export function HistoricalAnalytics() {
   const [district, setDistrict] = useState("all");
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
-  const [previewSample, setPreviewSample] = useState(false);
 
   const params: DateRangeParams = {
     district: district === "all" ? undefined : district,
@@ -75,6 +73,7 @@ export function HistoricalAnalytics() {
 
   const {
     data: rainRes,
+    loading: rainLoading,
     refetch: refetchRain,
   } = useApi(getRainfall, params);
 
@@ -97,47 +96,21 @@ export function HistoricalAnalytics() {
     };
   }, [activeRows]);
 
-  if (tempLoading && activeRows.length === 0) {
-    return <LoadingSkeleton variant="page" count={4} />;
-  }
-
-  if (tempError && activeRows.length === 0) {
-    return (
-      <ErrorState
-        message={tempError}
-        onRetry={() => {
-          void refetchTemp();
-          void refetchRain();
-        }}
-      />
-    );
-  }
+  const refetchAll = () => {
+    void refetchTemp();
+    void refetchRain();
+  };
 
   return (
     <div className="space-y-6">
       <div className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-4 shadow-2xs">
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <div>
-            <div className="flex items-center gap-2">
-              <h2 className="text-lg font-semibold text-slate-900">
-                Historical Weather Observations
-              </h2>
-              <span className="inline-flex items-center rounded-full bg-blue-50 px-2 py-0.5 text-[11px] font-medium text-blue-700 ring-1 ring-blue-700/10">
-                Fabric Lakehouse Archive
-              </span>
-            </div>
-            <p className="text-xs text-slate-500">
-              Multi-month Open-Meteo & WeatherAPI climate archives across all 38 districts
-            </p>
-          </div>
-
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <DistrictFilter value={district} onChange={setDistrict} />
         </div>
 
         <DateRangeFilter
           startDate={startDate}
           endDate={endDate}
-          selectedDistrict={district}
           onApply={(start, end) => {
             setStartDate(start);
             setEndDate(end);
@@ -151,14 +124,17 @@ export function HistoricalAnalytics() {
       </div>
 
       <FabricStatusBanner
-        status={tempRes?.status}
-        isPreviewMode={previewSample}
-        onTogglePreview={() => setPreviewSample((prev) => !prev)}
-        onRefresh={() => {
-          void refetchTemp();
-          void refetchRain();
-        }}
+        status={tempRes?.data_status || tempRes?.status}
+        isStale={tempRes?.is_stale}
+        onRefresh={refetchAll}
       />
+
+      <AsyncSection
+        loading={tempLoading || rainLoading}
+        error={tempError}
+        hasData={Boolean(tempRes)}
+        onRetry={refetchAll}
+      >
 
       {/* Historical KPIs */}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
@@ -195,12 +171,12 @@ export function HistoricalAnalytics() {
       {activeRows.length === 0 ? (
         <EmptyState
           icon={Calendar}
-          title="No Historical Observations In Selected Range"
-          message="Adjust the date range (e.g. 2026-01-01 to 2026-11-03) or select another district to inspect historical trends."
-          actionLabel="Reset to Full Year 2026"
+          title="No observations for this selection"
+          message="There are no historical records for the selected dates or district."
+          actionLabel="Show all records"
           onAction={() => {
-            setStartDate("2026-01-01");
-            setEndDate("2026-11-03");
+            setStartDate("");
+            setEndDate("");
             setDistrict("all");
           }}
         />
@@ -224,7 +200,7 @@ export function HistoricalAnalytics() {
 
           <ChartCard
             title="Historical Observation Log"
-            subtitle="Microsoft Fabric Gold table records for selected dates"
+            subtitle="Daily records for the selected dates"
           >
             <DataTable
               data={activeRows}
@@ -234,6 +210,7 @@ export function HistoricalAnalytics() {
           </ChartCard>
         </>
       )}
+      </AsyncSection>
     </div>
   );
 }

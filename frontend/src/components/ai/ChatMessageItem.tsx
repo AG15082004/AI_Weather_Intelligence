@@ -105,6 +105,7 @@ export function ChatMessageItem({
             timestamp={message.observation_timestamp || message.timestamp}
             intent={message.intent}
             district={message.district}
+            validationPassed={message.validation_passed}
           />
 
           {/* Error Retry Action */}

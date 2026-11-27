@@ -4,6 +4,7 @@ Provides weather data, analytics, and AI-powered insights
 for all 38 districts of Tamil Nadu.
 """
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -12,6 +13,7 @@ import structlog
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 
 from app.config import get_settings
 from app.middleware.observability import ObservabilityMiddleware
@@ -24,7 +26,6 @@ from app.routers import (
     current_weather,
     air_quality,
     ai,
-    dashboard_builder,
     fabric,
     historical,
     monitoring,
@@ -76,7 +77,22 @@ async def lifespan(app: FastAPI):
         fabric_status=fabric_diag.get("status"),
         fabric_mode=fabric_diag.get("effective_auth_mode"),
     )
+
+    # 3. Warm the Fabric connection pool in the background so the first
+    #    dashboard request doesn't pay for token acquisition + TLS login.
+    async def _warm_pool() -> None:
+        try:
+            from app.database.query_executor import QueryExecutor
+            await QueryExecutor().execute_query("SELECT 1 AS warm")
+            log.info("fabric_pool_warmed")
+        except Exception as exc:  # non-fatal: requests will retry on demand
+            log.warning("fabric_pool_warmup_failed", error=str(exc))
+
+    warmup_task = asyncio.create_task(_warm_pool())
     yield
+    warmup_task.cancel()
+    from app.database.connection import get_pool
+    await get_pool().close()
     log.info("application_shutdown")
 
 
@@ -103,6 +119,9 @@ app.add_middleware(
     max_bytes=settings.max_request_body_bytes,
 )
 
+# Compress JSON payloads (analytics responses are 10-70 KB)
+app.add_middleware(GZipMiddleware, minimum_size=1024)
+
 # Observability, X-Request-ID, duration tracking & error masking
 app.add_middleware(ObservabilityMiddleware)
 
@@ -118,11 +137,6 @@ app.add_middleware(
     max_age=86400,
 )
 
-
-@app.options("/{full_path:path}", include_in_schema=False)
-async def options_catchall(full_path: str):
-    """Fallback handler for direct non-CORS OPTIONS probes."""
-    return Response(status_code=200)
 
 
 @app.exception_handler(Exception)
@@ -155,7 +169,6 @@ app.include_router(current_weather.router, prefix="/api")
 app.include_router(current_weather.weather_current_router, prefix="/api")
 app.include_router(air_quality.router, prefix="/api")
 app.include_router(ai.router, prefix="/api")
-app.include_router(dashboard_builder.router, prefix="/api")
 app.include_router(fabric.router, prefix="/api")
 app.include_router(historical.router, prefix="/api")
 app.include_router(monitoring.router, prefix="/api")

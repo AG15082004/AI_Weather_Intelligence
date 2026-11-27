@@ -50,9 +50,6 @@ export function Header({ onOpenMobileMenu }: HeaderProps) {
       </div>
 
       <div className="flex items-center gap-2.5">
-        <p className="hidden text-xs text-slate-500 md:block">
-          {currentRoute.description}
-        </p>
         <Badge
           variant="secondary"
           className="border border-blue-100 bg-blue-50 text-blue-700"

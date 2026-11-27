@@ -204,6 +204,8 @@ export interface ChatMessage {
   observation_timestamp?: string | null;
   chart?: ChartSpec | null;
   follow_up_suggestions?: string[];
+  validation_passed?: boolean;
+  request_id?: string;
   isError?: boolean;
   retryQuery?: string;
 }
@@ -222,37 +224,10 @@ export interface ChatResponse {
   data_summary?: Record<string, unknown>;
   chart?: ChartSpec | null;
   follow_up_suggestions?: string[];
+  validation_passed?: boolean;
+  request_id?: string;
   isError?: boolean;
   retryQuery?: string;
-}
-
-export interface DashboardWidget {
-  type:
-    | "kpi"
-    | "stat_card"
-    | "chart"
-    | "line_chart"
-    | "bar_chart"
-    | "pie_chart"
-    | "table"
-    | "map"
-    | "heatmap"
-    | "gauge";
-  title: string;
-  metric?: string;
-  config: Record<string, unknown>;
-  data?: unknown;
-}
-
-export interface DashboardSpec {
-  id?: string;
-  title: string;
-  description: string;
-  districts?: string[];
-  widgets: DashboardWidget[];
-  generated?: boolean;
-  fallback?: boolean;
-  error?: string | null;
 }
 
 export interface DateRangeParams {

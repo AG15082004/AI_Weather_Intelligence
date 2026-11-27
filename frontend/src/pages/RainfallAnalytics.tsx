@@ -2,22 +2,18 @@ import { useMemo, useState } from "react";
 import { AlertTriangle, CloudDrizzle, CloudRain, Droplets } from "lucide-react";
 import { getDistricts, getRainfall } from "@/api/endpoints";
 import { useApi } from "@/hooks/useApi";
-import {
-  getSampleDistrictWeather,
-  getSampleRainfallTrend,
-} from "@/lib/sampleData";
 import { KPICard } from "@/components/common/KPICard";
 import { ChartCard } from "@/components/common/ChartCard";
 import { DataTable, type DataTableColumn } from "@/components/common/DataTable";
 import { DistrictFilter } from "@/components/common/DistrictFilter";
 import { DateRangeFilter } from "@/components/filters/DateRangeFilter";
-import { LoadingSkeleton } from "@/components/common/LoadingSkeleton";
-import { ErrorState } from "@/components/common/ErrorState";
+import { AsyncSection } from "@/components/common/AsyncSection";
 import { EmptyState } from "@/components/common/EmptyState";
 import { FabricStatusBanner } from "@/components/common/FabricStatusBanner";
 import { RainfallChart } from "@/components/charts/RainfallChart";
 import { ComparisonChart } from "@/components/charts/ComparisonChart";
 import { Badge } from "@/components/ui/badge";
+import { isSameDistrict } from "@/lib/districts";
 import type { DateRangeParams, RainfallData } from "@/types";
 
 function RainfallIntensityBadge({ category }: { category?: string }) {
@@ -75,7 +71,6 @@ export function RainfallAnalytics() {
   const [district, setDistrict] = useState("all");
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
-  const [previewSample, setPreviewSample] = useState(false);
 
   const params: DateRangeParams = {
     district: district === "all" ? undefined : district,
@@ -88,35 +83,23 @@ export function RainfallAnalytics() {
     params
   );
 
-  const { data: districtsResponse } = useApi(getDistricts);
+  // District comparison follows the same date window as the main data
+  const { data: districtsResponse } = useApi(getDistricts, {
+    start_date: params.start_date,
+    end_date: params.end_date,
+  });
 
-  const activeRows = useMemo(() => {
-    if (previewSample) {
-      return getSampleRainfallTrend(
-        district === "all" ? undefined : district
-      );
-    }
-    return response?.data ?? [];
-  }, [previewSample, district, response?.data]);
+  const activeRows = useMemo(() => response?.data ?? [], [response?.data]);
 
   const districtRainfall = useMemo(() => {
-    if (previewSample) {
-      const all = getSampleDistrictWeather();
-      if (district !== "all") {
-        return all.filter((d) => d.district === district);
-      }
-      return [...all]
-        .sort((a, b) => b.total_rainfall - a.total_rainfall)
-        .slice(0, 10);
-    }
     const all = districtsResponse?.data ?? [];
     if (district !== "all") {
-      return all.filter((d) => d.district === district);
+      return all.filter((d) => isSameDistrict(d.district, district));
     }
     return [...all]
       .sort((a, b) => b.total_rainfall - a.total_rainfall)
       .slice(0, 10);
-  }, [previewSample, districtsResponse?.data, district]);
+  }, [districtsResponse?.data, district]);
 
   const metrics = useMemo(() => {
     if (activeRows.length === 0) {
@@ -142,20 +125,6 @@ export function RainfallAnalytics() {
     };
   }, [activeRows]);
 
-  if (loading && !previewSample) {
-    return <LoadingSkeleton variant="page" count={4} />;
-  }
-
-  if (error && !previewSample) {
-    return (
-      <ErrorState
-        message={error}
-        onRetry={() => void refetch()}
-        onUseSample={() => setPreviewSample(true)}
-      />
-    );
-  }
-
   return (
     <div className="space-y-5">
       <div className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-4 shadow-2xs">
@@ -165,7 +134,6 @@ export function RainfallAnalytics() {
         <DateRangeFilter
           startDate={startDate}
           endDate={endDate}
-          selectedDistrict={district}
           onApply={(start, end) => {
             setStartDate(start);
             setEndDate(end);
@@ -179,12 +147,17 @@ export function RainfallAnalytics() {
       </div>
 
       <FabricStatusBanner
-        status={response?.status}
-        isPreviewMode={previewSample}
-        onTogglePreview={() => setPreviewSample((prev) => !prev)}
+        status={response?.data_status || response?.status}
+        isStale={response?.is_stale}
         onRefresh={() => void refetch()}
       />
 
+      <AsyncSection
+        loading={loading}
+        error={error}
+        hasData={Boolean(response)}
+        onRetry={() => void refetch()}
+      >
       {/* KPI Cards */}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <KPICard
@@ -224,9 +197,7 @@ export function RainfallAnalytics() {
       {activeRows.length === 0 ? (
         <EmptyState
           title="No Rainfall Observations Available"
-          message="No records found for the selected date range. Select 'Today' or 'Yesterday' to view actual current precipitation telemetry."
-          actionLabel="Preview Sample Rainfall Analytics"
-          onAction={() => setPreviewSample(true)}
+          message="No records found in Microsoft Fabric Lakehouse for the selected filters."
         />
       ) : (
         <>
@@ -262,8 +233,8 @@ export function RainfallAnalytics() {
           </div>
 
           <ChartCard
-            title="Rainfall Observations & IMD Classification"
-            subtitle="Distinguishes measured positive, measured zero (dry), and unmeasured dates"
+            title="Rainfall Log"
+            subtitle="Daily rainfall with IMD intensity classification"
           >
             <DataTable
               data={activeRows}
@@ -273,6 +244,7 @@ export function RainfallAnalytics() {
           </ChartCard>
         </>
       )}
+      </AsyncSection>
     </div>
   );
 }

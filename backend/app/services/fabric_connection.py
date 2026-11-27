@@ -11,6 +11,7 @@ Supports:
 import asyncio
 import os
 import struct
+import threading
 import time
 from typing import Any, Dict, Optional, Tuple
 
@@ -65,6 +66,7 @@ class FabricConnectionService:
         # Token caching state: (packed_token_bytes, expires_on_epoch)
         self._cached_token_struct: Optional[bytes] = None
         self._cached_token_expires_on: float = 0.0
+        self._token_lock = threading.Lock()
 
     @property
     def auth_mode(self) -> str:
@@ -164,6 +166,10 @@ class FabricConnectionService:
         Refreshes token automatically if expired or within 300 seconds of expiry.
         Token strings are never logged or exposed.
         """
+        with self._token_lock:
+            return self._acquire_azure_cli_token()
+
+    def _acquire_azure_cli_token(self) -> bytes:
         now = time.time()
         # Reuse cached token if valid for at least 5 more minutes
         if self._cached_token_struct and now < (self._cached_token_expires_on - 300):
@@ -199,6 +205,10 @@ class FabricConnectionService:
         Refreshes token automatically if expired or within 300 seconds of expiry.
         Token strings are never logged or exposed.
         """
+        with self._token_lock:
+            return self._acquire_service_principal_token()
+
+    def _acquire_service_principal_token(self) -> bytes:
         now = time.time()
         if self._cached_token_struct and now < (self._cached_token_expires_on - 300):
             return self._cached_token_struct
@@ -366,18 +376,7 @@ class FabricConnectionService:
 
         for attempt in range(1, max_retries + 2):
             try:
-                conn_str, attrs = self.build_connection_params()
-                if attrs:
-                    self._connection = pyodbc.connect(
-                        conn_str,
-                        attrs_before=attrs,
-                        timeout=self._settings.fabric_connection_timeout,
-                    )
-                else:
-                    self._connection = pyodbc.connect(
-                        conn_str,
-                        timeout=self._settings.fabric_connection_timeout,
-                    )
+                self._connection = await asyncio.to_thread(self.open_connection)
                 log.info("fabric_connected_successfully", attempt=attempt)
                 return self._connection
             except Exception as exc:
@@ -403,6 +402,29 @@ class FabricConnectionService:
         if last_exception:
             raise last_exception
         raise RuntimeError("Failed to establish Microsoft Fabric connection")
+
+    def open_connection(self) -> pyodbc.Connection:
+        """Open a brand-new connection (blocking; call from a worker thread).
+
+        autocommit=True is essential: pyodbc defaults to an implicit transaction,
+        and Fabric's SQL endpoint uses snapshot isolation, so a long-lived
+        connection with an open transaction keeps reading the data snapshot from
+        the moment it first queried and never sees newly ingested rows.
+        """
+        conn_str, attrs = self.build_connection_params()
+        kwargs: Dict[str, Any] = {
+            "timeout": self._settings.fabric_connection_timeout,
+            "autocommit": True,
+        }
+        if attrs:
+            kwargs["attrs_before"] = attrs
+        return pyodbc.connect(conn_str, **kwargs)
+
+    def invalidate_token(self) -> None:
+        """Drop the cached access token so the next connection fetches a new one."""
+        with self._token_lock:
+            self._cached_token_struct = None
+            self._cached_token_expires_on = 0.0
 
     async def disconnect(self) -> None:
         """Close the active connection cleanly."""
