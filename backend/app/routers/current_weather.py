@@ -31,7 +31,24 @@ async def get_current_weather(
     return await weather_service.get_current_weather(district=district, date_param=date)
 
 
+@router.get("/freshness")
+async def get_current_weather_freshness():
+    """Get the latest observation timestamp recorded in Fabric Lakehouse."""
+    latest_ts = await weather_service.check_lakehouse_freshness()
+    return {
+        "status": "success",
+        "latest_observation": latest_ts,
+        "version": latest_ts,
+    }
+
+
 weather_current_router = APIRouter(prefix="/weather/current", tags=["current weather"])
+
+
+@weather_current_router.get("/freshness")
+async def get_weather_current_freshness_alias():
+    """Compatibility alias for /api/weather/current/freshness."""
+    return await get_current_weather_freshness()
 
 
 @weather_current_router.get("", include_in_schema=False)

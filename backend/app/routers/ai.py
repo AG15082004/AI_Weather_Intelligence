@@ -4,6 +4,7 @@ Provides conversational weather insights, entity-extracted analytics,
 period comparisons, and structured chart recommendations.
 """
 
+from datetime import date
 from typing import Any, Dict, Optional
 import structlog
 from fastapi import APIRouter, HTTPException, Request

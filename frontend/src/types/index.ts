@@ -87,6 +87,7 @@ export interface DistrictWeather {
   wind_speed?: number;
   current_temp?: number;
   current_condition?: string;
+  last_updated?: string;
   latitude?: number;
   longitude?: number;
   elevation_m?: number;
@@ -138,6 +139,32 @@ export interface WeatherOverview {
   humidity_trend?: HumidityData[];
   district_comparison: DistrictWeather[];
   rainfall_quality?: RainfallQualityMetadata;
+  latest_records?: CurrentWeather[];
+  latest_summary?: {
+    districts_reporting?: number;
+    avg_temperature: number | null;
+    max_temperature: number | null;
+    min_temperature: number | null;
+    avg_humidity: number | null;
+    total_rainfall: number | null;
+    latest_observation?: string;
+    hottest_district?: string | null;
+    hottest_temperature?: number | null;
+    coolest_district?: string | null;
+    coolest_temperature?: number | null;
+    wettest_district?: string | null;
+    wettest_rainfall?: number | null;
+    humid_district?: string | null;
+    humid_percentage?: number | null;
+  };
+  historical_aggregate?: {
+    avg_temperature: number | null;
+    max_temperature: number | null;
+    min_temperature: number | null;
+    total_rainfall: number | null;
+    avg_humidity: number | null;
+  };
+  is_realtime_default?: boolean;
 }
 
 export interface CurrentWeather {

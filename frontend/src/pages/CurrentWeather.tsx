@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { format, isValid, parseISO } from "date-fns";
 import {
   Cloud,
@@ -13,6 +13,7 @@ import {
   Thermometer,
   Wind,
   Calendar,
+  RefreshCw,
 } from "lucide-react";
 import { getCurrentWeather } from "@/api/endpoints";
 import { useApi } from "@/hooks/useApi";
@@ -131,8 +132,22 @@ export function CurrentWeather() {
 
   const { data: response, loading, error, refetch } = useApi(
     getCurrentWeather,
-    apiParams
+    apiParams,
+    { pollIntervalMs: 30000 }
   );
+
+  const [lastRefreshedAt, setLastRefreshedAt] = useState<Date>(new Date());
+
+  useEffect(() => {
+    if (response) {
+      setLastRefreshedAt(new Date());
+    }
+  }, [response]);
+
+  const handleManualRefresh = async () => {
+    await refetch();
+    setLastRefreshedAt(new Date());
+  };
 
   const activeCards: CurrentWeatherType[] = useMemo(() => {
     const source = response?.data ?? [];
@@ -203,19 +218,41 @@ export function CurrentWeather() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
-            <Calendar className="size-4 text-slate-400" />
-            <label htmlFor="custom-date-picker" className="text-xs text-slate-500">
-              Specific Date:
-            </label>
-            <Input
-              id="custom-date-picker"
-              type="date"
-              max={todayIst}
-              value={selectedDate}
-              onChange={(e) => setSelectedDate(e.target.value)}
-              className="h-8 w-36 bg-white text-xs"
-            />
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span className="flex items-center gap-1.5 text-xs text-slate-500">
+              <Clock className="size-3.5 text-slate-400" />
+              Updated:{" "}
+              <span className="font-semibold text-slate-800">
+                {format(lastRefreshedAt, "hh:mm:ss a")}
+              </span>
+            </span>
+
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => void handleManualRefresh()}
+              disabled={loading}
+              className="h-8 gap-1.5 px-2.5 text-xs font-medium text-slate-700 hover:text-slate-900"
+              title="Refresh weather data"
+            >
+              <RefreshCw className={cn("size-3.5", loading && "animate-spin text-sky-600")} />
+              <span>{loading ? "Refreshing..." : "Refresh"}</span>
+            </Button>
+
+            <div className="flex items-center gap-2">
+              <Calendar className="size-4 text-slate-400" />
+              <label htmlFor="custom-date-picker" className="text-xs text-slate-500">
+                Specific Date:
+              </label>
+              <Input
+                id="custom-date-picker"
+                type="date"
+                max={todayIst}
+                value={selectedDate}
+                onChange={(e) => setSelectedDate(e.target.value)}
+                className="h-8 w-36 bg-white text-xs"
+              />
+            </div>
           </div>
         </div>
       </div>

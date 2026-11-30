@@ -55,7 +55,11 @@ export function DateRangeFilter({
   const [localStart, setLocalStart] = useState(startDate);
   const [localEnd, setLocalEnd] = useState(endDate);
   const [activePreset, setActivePreset] = useState<PresetKey>(
-    !startDate && !endDate ? "all" : "custom"
+    startDate === todayIst && endDate === todayIst
+      ? "today"
+      : !startDate && !endDate
+      ? "all"
+      : "custom"
   );
   const [validationError, setValidationError] = useState<string | null>(null);
 
@@ -63,10 +67,12 @@ export function DateRangeFilter({
   React.useEffect(() => {
     setLocalStart(startDate);
     setLocalEnd(endDate);
-    if (!startDate && !endDate) {
+    if (startDate === todayIst && endDate === todayIst) {
+      setActivePreset("today");
+    } else if (!startDate && !endDate) {
       setActivePreset("all");
     }
-  }, [startDate, endDate]);
+  }, [startDate, endDate, todayIst]);
 
   const handlePresetChange = (presetKey: PresetKey) => {
     setActivePreset(presetKey);
@@ -102,17 +108,17 @@ export function DateRangeFilter({
   };
 
   const handleReset = () => {
-    const defaultRange = getPresetDateRange("all");
-    setActivePreset("all");
-    setLocalStart(defaultRange.startDate);
-    setLocalEnd(defaultRange.endDate);
+    const today = getPresetDateRange("today");
+    setActivePreset("today");
+    setLocalStart(today.startDate);
+    setLocalEnd(today.endDate);
     setValidationError(null);
-    onStartDateChange?.("");
-    onEndDateChange?.("");
+    onStartDateChange?.(today.startDate);
+    onEndDateChange?.(today.endDate);
     if (onReset) {
       onReset();
     } else {
-      onApply?.(defaultRange.startDate, defaultRange.endDate, "all");
+      onApply?.(today.startDate, today.endDate, "today");
     }
   };
 

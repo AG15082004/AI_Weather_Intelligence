@@ -4,6 +4,8 @@ export interface UseApiOptions {
   enabled?: boolean;
   /** How long a response stays fresh in the client cache (ms). Default 60s. */
   cacheTtlMs?: number;
+  /** Optional background polling interval in ms (e.g. 30000 = 30s) for real-time lakehouse auto-refresh. */
+  pollIntervalMs?: number;
 }
 
 export interface UseApiResult<T> {
@@ -12,7 +14,7 @@ export interface UseApiResult<T> {
   loading: boolean;
   error: string | null;
   /** Re-run the request, bypassing the client cache. */
-  refetch: () => Promise<void>;
+  refetch: (options?: { force?: boolean }) => Promise<void>;
 }
 
 const DEFAULT_TTL_MS = 60_000;
@@ -80,6 +82,9 @@ export function useApi<T, P = undefined>(
           setLoading(false);
           return;
         }
+      } else {
+        // Evict from client cache when explicitly refetching / polling
+        responseCache.get(apiFunction)?.delete(paramsKey);
       }
 
       // Keep showing the previous data while the new request runs.
@@ -122,7 +127,28 @@ export function useApi<T, P = undefined>(
     void run(false);
   }, [run]);
 
-  const refetch = useCallback(() => run(true), [run]);
+  // Periodic background polling: ensures dashboard updates immediately when Lakehouse receives new 3-hour batches
+  useEffect(() => {
+    if (!enabled || !options?.pollIntervalMs || options.pollIntervalMs <= 0) return;
+    const interval = setInterval(() => {
+      void run(true);
+    }, options.pollIntervalMs);
+    return () => clearInterval(interval);
+  }, [enabled, options?.pollIntervalMs, run]);
+
+  // Re-fetch on tab focus/wake-up so returning users always see fresh lakehouse records
+  useEffect(() => {
+    if (!enabled) return;
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        void run(true);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, [enabled, run]);
+
+  const refetch = useCallback((_opts?: { force?: boolean }) => run(true), [run]);
 
   return { data, loading, error, refetch };
 }

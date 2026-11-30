@@ -89,8 +89,26 @@ async def lifespan(app: FastAPI):
             log.warning("fabric_pool_warmup_failed", error=str(exc))
 
     warmup_task = asyncio.create_task(_warm_pool())
+
+    # 4. Continuous Lakehouse Freshness Watcher:
+    #    Checks every 30 seconds whether a new 3-hour batch arrived in Microsoft Fabric.
+    #    When new records arrive, instantly evicts stale cache entries so the dashboard updates immediately.
+    async def _lakehouse_freshness_poller() -> None:
+        from app.services.weather_service import WeatherService
+        ws = WeatherService()
+        while True:
+            try:
+                await asyncio.sleep(30)
+                await ws.check_lakehouse_freshness()
+            except asyncio.CancelledError:
+                break
+            except Exception as poll_err:
+                log.debug("lakehouse_freshness_tick_handled", error=str(poll_err))
+
+    freshness_task = asyncio.create_task(_lakehouse_freshness_poller())
     yield
     warmup_task.cancel()
+    freshness_task.cancel()
     from app.database.connection import get_pool
     await get_pool().close()
     log.info("application_shutdown")

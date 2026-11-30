@@ -111,6 +111,7 @@ function normalizeDistrictRow(row: RawRecord): DistrictWeather {
     elevation_m:
       row.elevation_m != null ? toNumber(row.elevation_m) : undefined,
     zone: row.zone ? toStr(row.zone) : undefined,
+    last_updated: row.last_updated ? toStr(row.last_updated) : undefined,
   };
 }
 
@@ -206,6 +207,12 @@ export async function getOverview(
       ? (payload.district_comparison as RawRecord[]).map(normalizeDistrictRow)
       : [],
     rainfall_quality: payload.rainfall_quality as RainfallQualityMetadata | undefined,
+    latest_records: Array.isArray(payload.latest_records)
+      ? (payload.latest_records as RawRecord[]).map(normalizeCurrentWeatherRow)
+      : undefined,
+    latest_summary: payload.latest_summary as WeatherOverview["latest_summary"],
+    historical_aggregate: payload.historical_aggregate as WeatherOverview["historical_aggregate"],
+    is_realtime_default: Boolean(payload.is_realtime_default),
   };
 
   return {
@@ -475,5 +482,18 @@ export interface OperationalStatus {
 
 export async function getOperationalStatus(): Promise<OperationalStatus> {
   const res = await apiClient.get<OperationalStatus>("/api/monitoring/operational-status");
+  return res.data;
+}
+
+export async function getWeatherFreshness(): Promise<{
+  status: string;
+  latest_observation: string;
+  version: string;
+}> {
+  const res = await apiClient.get<{
+    status: string;
+    latest_observation: string;
+    version: string;
+  }>("/api/current-weather/freshness");
   return res.data;
 }
