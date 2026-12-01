@@ -51,7 +51,7 @@ class MetricsService:
 
         # AI Engine Telemetry
         self.ai_total_queries = 0
-        self.ai_ollama_queries = 0
+        self.ai_openai_queries = 0
         self.ai_deterministic_queries = 0
         self.ai_failed_queries = 0
         self._recent_ai_durations: deque = deque(maxlen=100)
@@ -147,8 +147,8 @@ class MetricsService:
         """Record an AI agent natural language query execution."""
         with self._lock_state:
             self.ai_total_queries += 1
-            if provider == "ollama":
-                self.ai_ollama_queries += 1
+            if provider == "openai":
+                self.ai_openai_queries += 1
             else:
                 self.ai_deterministic_queries += 1
 
@@ -216,7 +216,7 @@ class MetricsService:
                 },
                 "ai_metrics": {
                     "total_queries": self.ai_total_queries,
-                    "ollama_queries": self.ai_ollama_queries,
+                    "openai_queries": self.ai_openai_queries,
                     "deterministic_queries": self.ai_deterministic_queries,
                     "failed_queries": self.ai_failed_queries,
                     "avg_duration_ms": avg_ai_latency,

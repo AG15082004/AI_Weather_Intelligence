@@ -8,6 +8,7 @@ Loads settings from environment variables and .env file.
 Loads settings from environment variables and .env file.
 """
 
+from pathlib import Path
 from typing import Any, List, Optional
 from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -89,6 +90,11 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("FABRIC_QUERY_TIMEOUT"),
         description="Fabric SQL query execution timeout in seconds",
     )
+    fabric_pool_size: int = Field(
+        default=4,
+        validation_alias=AliasChoices("FABRIC_POOL_SIZE"),
+        description="Maximum number of concurrent pooled Fabric SQL connections",
+    )
     fabric_max_retries: int = Field(
         default=2,
         validation_alias=AliasChoices("FABRIC_MAX_RETRIES"),
@@ -161,25 +167,25 @@ class Settings(BaseSettings):
     def fabric_authentication(self) -> str:
         return self.fabric_auth_mode
 
-    # Ollama & AI Configuration
+    # Centralized OpenAI GPT-6 Luna Configuration
     ai_provider: str = Field(
-        default="auto",
+        default="openai",
         validation_alias=AliasChoices("AI_PROVIDER"),
-        description="AI provider strategy: auto, openai, ollama, or deterministic",
+        description="Centralized AI provider: openai or deterministic",
     )
     openai_api_key: Optional[str] = Field(
         default=None,
         validation_alias=AliasChoices("OPENAI_API_KEY"),
-        description="OpenAI API Key for GPT-6 Luna online responses",
+        description="OpenAI API Key for GPT-6 Luna responses",
     )
     openai_model: str = Field(
         default="gpt-6-luna",
         validation_alias=AliasChoices("OPENAI_MODEL"),
-        description="OpenAI model name to use for online AI features",
+        description="Standardized OpenAI model identifier",
     )
     openai_timeout_seconds: float = Field(
         default=30.0,
-        validation_alias=AliasChoices("OPENAI_TIMEOUT_SECONDS", "OPENAI_TIMEOUT"),
+        validation_alias=AliasChoices("OPENAI_TIMEOUT_SECONDS", "OPENAI_TIMEOUT", "AI_REQUEST_TIMEOUT"),
         description="Timeout for OpenAI Responses API requests in seconds",
     )
     openai_max_output_tokens: int = Field(
@@ -187,28 +193,6 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("OPENAI_MAX_OUTPUT_TOKENS"),
         description="Maximum output tokens for OpenAI generation",
     )
-    ollama_base_url: str = Field(
-        default="http://127.0.0.1:11434",
-        description="Ollama API base URL",
-    )
-    ollama_model: str = Field(
-        default="qwen3:4b",
-        description="Ollama model name to use for AI features",
-    )
-    ai_request_timeout: int = Field(
-        default=30,
-        validation_alias=AliasChoices("AI_REQUEST_TIMEOUT", "OLLAMA_TIMEOUT"),
-        description="Timeout for AI generation requests in seconds",
-    )
-    ollama_connect_timeout: float = Field(
-        default=2.5,
-        validation_alias=AliasChoices("OLLAMA_CONNECT_TIMEOUT"),
-        description="Connection timeout for Ollama health checks in seconds",
-    )
-
-    @property
-    def ollama_timeout(self) -> float:
-        return float(self.ai_request_timeout)
 
     # Production Security & Monitoring
     admin_api_key: Optional[str] = Field(
@@ -265,7 +249,11 @@ class Settings(BaseSettings):
         return [origin.strip() for origin in self.cors_origins.split(",")]
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=(
+            str(Path(__file__).resolve().parent.parent / ".env"),
+            ".env",
+            "backend/.env",
+        ),
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",

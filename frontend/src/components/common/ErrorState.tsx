@@ -1,4 +1,4 @@
-import { AlertCircle, RefreshCw, Sparkles } from "lucide-react";
+import { AlertCircle, RefreshCw } from "lucide-react";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 
@@ -6,6 +6,7 @@ export interface ErrorStateProps {
   title?: string;
   message: string;
   onRetry?: () => void;
+  // Kept optional for backward compatibility during cleanup
   onUseSample?: () => void;
 }
 
@@ -13,7 +14,6 @@ export function ErrorState({
   title = "Unable to load weather data",
   message,
   onRetry,
-  onUseSample,
 }: ErrorStateProps) {
   return (
     <Card className="border-rose-200 bg-white shadow-xs">
@@ -23,24 +23,14 @@ export function ErrorState({
         </div>
         <h3 className="mt-4 text-base font-semibold text-slate-900">{title}</h3>
         <p className="mt-1.5 max-w-md text-sm text-slate-500">{message}</p>
-        <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
-          {onRetry && (
+        {onRetry && (
+          <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
             <Button onClick={onRetry} className="gap-1.5">
               <RefreshCw className="size-4" />
               Retry Connection
             </Button>
-          )}
-          {onUseSample && (
-            <Button
-              variant="outline"
-              onClick={onUseSample}
-              className="gap-1.5"
-            >
-              <Sparkles className="size-4 text-blue-600" />
-              Preview Sample TN Data
-            </Button>
-          )}
-        </div>
+          </div>
+        )}
       </CardContent>
     </Card>
   );

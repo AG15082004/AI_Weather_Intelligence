@@ -5,8 +5,6 @@ import type {
   ChatResponse,
   ChartSpec,
   CurrentWeather,
-  DashboardSpec,
-  DashboardWidget,
   DataReliabilityMetadata,
   DataStatus,
   DateRangeParams,
@@ -113,6 +111,7 @@ function normalizeDistrictRow(row: RawRecord): DistrictWeather {
     elevation_m:
       row.elevation_m != null ? toNumber(row.elevation_m) : undefined,
     zone: row.zone ? toStr(row.zone) : undefined,
+    last_updated: row.last_updated ? toStr(row.last_updated) : undefined,
   };
 }
 
@@ -169,38 +168,6 @@ function normalizeAirQualityRow(row: RawRecord): AirQuality {
   };
 }
 
-function normalizeWidget(raw: RawRecord): DashboardWidget {
-  const typeStr = toStr(raw.type, "kpi");
-  const validTypes = [
-    "kpi",
-    "stat_card",
-    "chart",
-    "line_chart",
-    "bar_chart",
-    "pie_chart",
-    "table",
-    "map",
-    "heatmap",
-    "gauge",
-  ] as const;
-  const widgetType = (
-    validTypes.includes(typeStr as (typeof validTypes)[number])
-      ? typeStr
-      : "kpi"
-  ) as DashboardWidget["type"];
-
-  return {
-    type: widgetType,
-    title: toStr(raw.title ?? raw.label ?? raw.metric, "Metric"),
-    metric: raw.metric ? toStr(raw.metric) : undefined,
-    config:
-      raw.config && typeof raw.config === "object"
-        ? (raw.config as Record<string, unknown>)
-        : { metric: raw.metric },
-    data: raw.data,
-  };
-}
-
 export async function getOverview(
   params?: DateRangeParams
 ): Promise<ApiResponse<WeatherOverview>> {
@@ -240,6 +207,12 @@ export async function getOverview(
       ? (payload.district_comparison as RawRecord[]).map(normalizeDistrictRow)
       : [],
     rainfall_quality: payload.rainfall_quality as RainfallQualityMetadata | undefined,
+    latest_records: Array.isArray(payload.latest_records)
+      ? (payload.latest_records as RawRecord[]).map(normalizeCurrentWeatherRow)
+      : undefined,
+    latest_summary: payload.latest_summary as WeatherOverview["latest_summary"],
+    historical_aggregate: payload.historical_aggregate as WeatherOverview["historical_aggregate"],
+    is_realtime_default: Boolean(payload.is_realtime_default),
   };
 
   return {
@@ -427,7 +400,8 @@ export async function chatWithAI(
   message: string,
   context?: string,
   conversationId?: string,
-  district?: string
+  district?: string,
+  filters?: Record<string, unknown>
 ): Promise<ChatResponse> {
   const res = await apiClient.post<RawRecord>(
     "/api/ai/chat",
@@ -437,8 +411,9 @@ export async function chatWithAI(
       context,
       conversation_id: conversationId,
       district,
+      filters,
     },
-    { timeout: 60000 } // 60s timeout to allow Microsoft Fabric + local Ollama inference
+    { timeout: 60000 } // 60s timeout to allow Microsoft Fabric query execution + OpenAI GPT-6 Luna inference
   );
   const raw = res.data || {};
   return {
@@ -471,45 +446,6 @@ export async function clearChatSession(conversationId: string): Promise<void> {
   }
 }
 
-export async function generateDashboard(
-  request: string | { prompt: string; districts?: string[] }
-): Promise<DashboardSpec> {
-  const body =
-    typeof request === "string" ? { prompt: request } : request;
-  const res = await apiClient.post<RawRecord>("/api/dashboard/generate", body);
-  const raw = res.data || {};
-  return {
-    id: raw.id ? toStr(raw.id) : undefined,
-    title: toStr(raw.title ?? raw.name, "Custom Weather Dashboard"),
-    description: toStr(raw.description, body.prompt),
-    districts: Array.isArray(raw.districts)
-      ? (raw.districts as string[])
-      : [],
-    widgets: Array.isArray(raw.widgets)
-      ? (raw.widgets as RawRecord[]).map(normalizeWidget)
-      : [],
-    generated: Boolean(raw.generated),
-    fallback: Boolean(raw.fallback),
-    error: raw.error ? toStr(raw.error) : null,
-  };
-}
-
-export async function getDashboardPresets(): Promise<DashboardSpec[]> {
-  const res = await apiClient.get<RawRecord[]>("/api/dashboard/presets");
-  const list = Array.isArray(res.data) ? res.data : [];
-  return list.map((raw) => ({
-    id: raw.id ? toStr(raw.id) : undefined,
-    title: toStr(raw.title ?? raw.name, "Preset Dashboard"),
-    description: toStr(raw.description),
-    districts: Array.isArray(raw.districts)
-      ? (raw.districts as string[])
-      : [],
-    widgets: Array.isArray(raw.widgets)
-      ? (raw.widgets as RawRecord[]).map(normalizeWidget)
-      : [],
-  }));
-}
-
 export interface OperationalStatus {
   status: string;
   service: string;
@@ -530,7 +466,8 @@ export interface OperationalStatus {
     status: string;
     active_provider: string;
     provider_reason: string;
-    ollama_available: boolean;
+    openai_configured?: boolean;
+    model?: string;
     avg_latency_ms: number;
   };
   data_freshness: {
@@ -545,5 +482,18 @@ export interface OperationalStatus {
 
 export async function getOperationalStatus(): Promise<OperationalStatus> {
   const res = await apiClient.get<OperationalStatus>("/api/monitoring/operational-status");
+  return res.data;
+}
+
+export async function getWeatherFreshness(): Promise<{
+  status: string;
+  latest_observation: string;
+  version: string;
+}> {
+  const res = await apiClient.get<{
+    status: string;
+    latest_observation: string;
+    version: string;
+  }>("/api/current-weather/freshness");
   return res.data;
 }

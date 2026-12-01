@@ -10,6 +10,7 @@ import {
   Droplets,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { LoadingSpinner } from "@/components/common/LoadingSpinner";
 import { getComparison } from "@/api/endpoints";
 import {
   getComparisonPresets,
@@ -288,11 +289,7 @@ export function PeriodComparisonPanel({
         </div>
       )}
 
-      {loading && (
-        <div className="py-6 text-center text-xs text-slate-500 animate-pulse">
-          Computing period comparison across Fabric lakehouse records...
-        </div>
-      )}
+      {loading && <LoadingSpinner label="Comparing periods…" minHeight={120} />}
 
       {error && !loading && (
         <div className="flex items-center gap-2 rounded-md bg-rose-50 p-3 text-xs text-rose-700">

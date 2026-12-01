@@ -2,21 +2,17 @@ import { useMemo, useState } from "react";
 import { Flame, Snowflake, Thermometer, TrendingUp } from "lucide-react";
 import { getDistricts, getTemperature } from "@/api/endpoints";
 import { useApi } from "@/hooks/useApi";
-import {
-  getSampleDistrictWeather,
-  getSampleTemperatureTrend,
-} from "@/lib/sampleData";
 import { KPICard } from "@/components/common/KPICard";
 import { ChartCard } from "@/components/common/ChartCard";
 import { DataTable, type DataTableColumn } from "@/components/common/DataTable";
 import { DistrictFilter } from "@/components/common/DistrictFilter";
 import { DateRangeFilter } from "@/components/common/DateRangeFilter";
-import { LoadingSkeleton } from "@/components/common/LoadingSkeleton";
-import { ErrorState } from "@/components/common/ErrorState";
+import { AsyncSection } from "@/components/common/AsyncSection";
 import { EmptyState } from "@/components/common/EmptyState";
 import { FabricStatusBanner } from "@/components/common/FabricStatusBanner";
 import { TemperatureChart } from "@/components/charts/TemperatureChart";
 import { ComparisonChart } from "@/components/charts/ComparisonChart";
+import { isSameDistrict } from "@/lib/districts";
 import {
   Bar,
   BarChart,
@@ -63,9 +59,8 @@ const COLUMNS: DataTableColumn<TemperatureData>[] = [
 
 export function TemperatureAnalytics() {
   const [district, setDistrict] = useState("all");
-  const [startDate, setStartDate] = useState("2026-11-06");
-  const [endDate, setEndDate] = useState("2026-11-12");
-  const [previewSample, setPreviewSample] = useState(false);
+  const [startDate, setStartDate] = useState("");
+  const [endDate, setEndDate] = useState("");
 
   const params: DateRangeParams = {
     district: district === "all" ? undefined : district,
@@ -78,31 +73,21 @@ export function TemperatureAnalytics() {
     params
   );
 
-  const { data: districtsResponse } = useApi(getDistricts);
+  // District benchmarks follow the same date window as the main data
+  const { data: districtsResponse } = useApi(getDistricts, {
+    start_date: params.start_date,
+    end_date: params.end_date,
+  });
 
-  const activeRows = useMemo(() => {
-    if (previewSample) {
-      return getSampleTemperatureTrend(
-        district === "all" ? undefined : district
-      );
-    }
-    return response?.data ?? [];
-  }, [previewSample, district, response?.data]);
+  const activeRows = useMemo(() => response?.data ?? [], [response?.data]);
 
   const districtBenchmarks = useMemo(() => {
-    if (previewSample) {
-      const all = getSampleDistrictWeather();
-      if (district !== "all") {
-        return all.filter((d) => d.district === district);
-      }
-      return all.slice(0, 10);
-    }
     const all = districtsResponse?.data ?? [];
     if (district !== "all") {
-      return all.filter((d) => d.district === district);
+      return all.filter((d) => isSameDistrict(d.district, district));
     }
     return all.slice(0, 10);
-  }, [previewSample, districtsResponse?.data, district]);
+  }, [districtsResponse?.data, district]);
 
   const stats = useMemo(() => {
     if (activeRows.length === 0) {
@@ -139,20 +124,6 @@ export function TemperatureAnalytics() {
     return buckets;
   }, [activeRows]);
 
-  if (loading && !previewSample) {
-    return <LoadingSkeleton variant="page" count={4} />;
-  }
-
-  if (error && !previewSample) {
-    return (
-      <ErrorState
-        message={error}
-        onRetry={() => void refetch()}
-        onUseSample={() => setPreviewSample(true)}
-      />
-    );
-  }
-
   return (
     <div className="space-y-6">
       <div className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-4 shadow-2xs">
@@ -162,25 +133,30 @@ export function TemperatureAnalytics() {
         <DateRangeFilter
           startDate={startDate}
           endDate={endDate}
-          selectedDistrict={district}
           onApply={(start, end) => {
             setStartDate(start);
             setEndDate(end);
           }}
           onReset={() => {
-            setStartDate("2026-11-06");
-            setEndDate("2026-11-12");
+            setStartDate("");
+            setEndDate("");
+            setDistrict("all");
           }}
         />
       </div>
 
       <FabricStatusBanner
-        status={response?.status}
-        isPreviewMode={previewSample}
-        onTogglePreview={() => setPreviewSample((prev) => !prev)}
+        status={response?.data_status || response?.status}
+        isStale={response?.is_stale}
         onRefresh={() => void refetch()}
       />
 
+      <AsyncSection
+        loading={loading}
+        error={error}
+        hasData={Boolean(response)}
+        onRetry={() => void refetch()}
+      >
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <KPICard
           title="Mean Temperature"
@@ -215,15 +191,13 @@ export function TemperatureAnalytics() {
       {activeRows.length === 0 ? (
         <EmptyState
           title="No Temperature Readings Available"
-          message="Temperature analytics will populate automatically once Microsoft Fabric SQL data is synced."
-          actionLabel="Preview Sample Temperature Analytics"
-          onAction={() => setPreviewSample(true)}
+          message="No Microsoft Fabric temperature observations were found for the selected filter."
         />
       ) : (
         <>
           <ChartCard
-            title="Daily & Monthly Temperature Trends"
-            subtitle="Maximum, average, and minimum temperature trajectory"
+            title="Temperature Trend"
+            subtitle="Daily maximum, average and minimum (°C)"
           >
             <TemperatureChart data={activeRows} height={320} />
           </ChartCard>
@@ -297,6 +271,7 @@ export function TemperatureAnalytics() {
           </ChartCard>
         </>
       )}
+      </AsyncSection>
     </div>
   );
 }

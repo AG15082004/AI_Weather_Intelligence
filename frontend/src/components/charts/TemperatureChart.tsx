@@ -18,6 +18,17 @@ export interface TemperatureChartProps {
 
 function formatDateLabel(raw: string): string {
   if (!raw) return "";
+  if (raw.includes(" ") || raw.includes("T")) {
+    const parts = raw.split(/[ T]/);
+    if (parts.length >= 2 && parts[1].includes(":")) {
+      const timeStr = parts[1].slice(0, 5);
+      const parsedDate = parseISO(parts[0]);
+      if (isValid(parsedDate)) {
+        return `${format(parsedDate, "MMM dd")} ${timeStr}`;
+      }
+      return `${parts[0]} ${timeStr}`;
+    }
+  }
   const parsed = parseISO(raw);
   if (isValid(parsed)) {
     return format(parsed, "MMM dd");

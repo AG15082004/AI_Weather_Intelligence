@@ -10,6 +10,7 @@ Queries the verified Gold and Silver tables:
   - [dbo].[dim_district]
 """
 
+import asyncio
 import time
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
@@ -26,6 +27,12 @@ from app.utils.date_utils import (
     get_ist_today,
     get_ist_yesterday,
     validate_date_range,
+)
+from app.utils.district_extractor import (
+    canonical_district_name,
+    get_district_id,
+    is_same_district,
+    to_fabric_district_name,
 )
 
 log = structlog.get_logger()
@@ -65,6 +72,43 @@ class WeatherService:
     def __init__(self, executor: Optional[QueryExecutor] = None) -> None:
         self._executor = executor or QueryExecutor()
         self._cache = shared_cache
+        self._last_known_lakehouse_timestamp: Optional[str] = None
+        self._last_freshness_check: float = 0.0
+
+    async def check_lakehouse_freshness(self) -> str:
+        """Query the latest observation timestamp from Fabric Lakehouse.
+        
+        If a newer timestamp arrives (e.g. from the 3-hour batch ingestion pipeline),
+        automatically purge the in-memory cache so stale data is never served.
+        """
+        now = time.time()
+        # Rate-limit Lakehouse timestamp probe to at most once per 10 seconds per worker
+        if now - self._last_freshness_check < 10.0 and self._last_known_lakehouse_timestamp:
+            return self._last_known_lakehouse_timestamp
+
+        try:
+            self._last_freshness_check = now
+            sql = "SELECT MAX(last_updated) as latest_ts FROM [dbo].[gold_current_weather_latest]"
+            rows = await self._executor.execute_query(sql)
+            latest_ts = str(rows[0]["latest_ts"]) if rows and rows[0].get("latest_ts") else None
+            if latest_ts:
+                if self._last_known_lakehouse_timestamp and latest_ts != self._last_known_lakehouse_timestamp:
+                    old_ts = self._last_known_lakehouse_timestamp
+                    self._last_known_lakehouse_timestamp = latest_ts
+                    cleared_count = self._cache.clear()
+                    log.info(
+                        "lakehouse_new_batch_arrived_cache_purged",
+                        new_timestamp=latest_ts,
+                        previous_timestamp=old_ts,
+                        cleared_cache_entries=cleared_count,
+                    )
+                else:
+                    self._last_known_lakehouse_timestamp = latest_ts
+                data_reliability_service.record_query_success("gold_current_weather_latest", latest_observation=latest_ts)
+            return latest_ts or ""
+        except Exception as exc:
+            log.warning("check_lakehouse_freshness_failed", error=str(exc))
+            return self._last_known_lakehouse_timestamp or ""
 
     def _get_from_cache(
         self,
@@ -146,144 +190,190 @@ class WeatherService:
         self,
         start_date: Optional[date] = None,
         end_date: Optional[date] = None,
+        district: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Get statewide weather overview aggregated from Fabric Lakehouse."""
+        """Get statewide or district-filtered weather overview aggregated from Fabric Lakehouse."""
         # 1. Enforce strict date range rules (IST, no future dates, start <= end)
         validate_date_range(start_date, end_date)
 
-        cache_key = f"overview:{start_date}:{end_date}"
+        # 2. Check lakehouse freshness: purges cache immediately if a new 3-hour batch arrived
+        await self.check_lakehouse_freshness()
+
+        clean_dist = district.strip() if district else None
+        fabric_district = to_fabric_district_name(clean_dist) if clean_dist else None
+        cache_key = f"overview:{start_date}:{end_date}:{fabric_district}"
         cached = self._get_from_cache(cache_key, dataset="gold_district_daily_analytics")
         if cached:
             return cached
         try:
 
-            log.info("fetch_fabric_weather_overview", start_date=str(start_date), end_date=str(end_date))
-            agg_params = (start_date, start_date, end_date, end_date)
+            log.info("fetch_fabric_weather_overview", start_date=str(start_date), end_date=str(end_date), district=fabric_district)
+            date_filter = """
+                WHERE (? IS NULL OR [date] >= ?)
+                  AND (? IS NULL OR [date] <= ?)
+            """
+            filter_params = (start_date, start_date, end_date, end_date, fabric_district, fabric_district)
+            comp_params = (start_date, start_date, end_date, end_date)
 
-            # 1. State-level temperature and humidity aggregate stats
-            # Union gold daily analytics and silver current telemetry for seamless date coverage
-            agg_sql = """
-                SELECT 
-                    COUNT(DISTINCT district) as districts_covered,
-                    ROUND(AVG(avg_temp), 1) as avg_temperature,
-                    ROUND(MAX(max_temp), 1) as max_temperature,
-                    ROUND(MIN(min_temp), 1) as min_temperature,
-                    ROUND(AVG(avg_humidity), 1) as avg_humidity
-                FROM (
-                    SELECT 
+            # Combined per-district daily source: gold daily analytics (historical)
+            # unioned with silver telemetry (recent days not yet rolled into gold).
+            daily_union = """
+                    SELECT
                         district_name as district,
                         weather_date as [date],
                         temperature_2m_mean as avg_temp,
                         temperature_2m_max as max_temp,
                         temperature_2m_min as min_temp,
+                        precipitation_sum as rainfall_mm,
                         relative_humidity_2m_mean as avg_humidity
                     FROM [dbo].[gold_district_daily_analytics]
                     UNION ALL
-                    SELECT 
+                    SELECT
                         district_name as district,
                         CAST(last_updated AS DATE) as [date],
                         AVG(temperature_c) as avg_temp,
                         MAX(temperature_c) as max_temp,
                         MIN(temperature_c) as min_temp,
+                        SUM(precipitation_mm) as rainfall_mm,
                         AVG(humidity) as avg_humidity
                     FROM [dbo].[silver_weather_current]
                     GROUP BY district_name, CAST(last_updated AS DATE)
-                ) combined
-                WHERE (? IS NULL OR [date] >= ?)
-                  AND (? IS NULL OR [date] <= ?)
             """
-            agg_rows = await self._executor.execute_query(agg_sql, agg_params)
-            agg = agg_rows[0] if agg_rows else {}
 
-            # 2. Get latest observation timestamp from current weather
-            latest_sql = "SELECT MAX(last_updated) as latest_observation FROM [dbo].[gold_current_weather_latest]"
-            latest_rows = await self._executor.execute_query(latest_sql)
-            latest_obs = latest_rows[0].get("latest_observation") if latest_rows else None
+            # 1. Temperature and humidity aggregate stats (statewide or filtered by district)
+            agg_sql = f"""
+                SELECT
+                    COUNT(DISTINCT district) as districts_covered,
+                    ROUND(AVG(avg_temp), 1) as avg_temperature,
+                    ROUND(MAX(max_temp), 1) as max_temperature,
+                    ROUND(MIN(min_temp), 1) as min_temperature,
+                    ROUND(AVG(avg_humidity), 1) as avg_humidity
+                FROM ({daily_union}) combined
+                {date_filter}
+                  AND (? IS NULL OR district = ?)
+            """
 
-            # 3. Daily temperature trend (chronological within filter)
-            temp_trend_sql = """
+            # 2. Live conditions + latest observation timestamp across all 38 districts (single read)
+            cw_sql = """
+                SELECT 
+                    district_id,
+                    district_name,
+                    temperature_c,
+                    feels_like_c,
+                    humidity,
+                    wind_kph,
+                    wind_direction,
+                    pressure_mb,
+                    condition_text,
+                    precipitation_mm,
+                    uv_index,
+                    cloud_cover,
+                    visibility_km,
+                    last_updated
+                FROM [dbo].[gold_current_weather_latest]
+                ORDER BY district_name ASC
+            """
+
+            # 3. Daily temperature trend (most recent 30 days within filter)
+            temp_trend_sql = f"""
                 SELECT TOP 30
                     [date],
                     ROUND(AVG(avg_temp), 1) as avg_temp,
                     ROUND(MAX(max_temp), 1) as max_temp,
                     ROUND(MIN(min_temp), 1) as min_temp
-                FROM (
-                    SELECT 
-                        weather_date as [date],
-                        temperature_2m_mean as avg_temp,
-                        temperature_2m_max as max_temp,
-                        temperature_2m_min as min_temp
-                    FROM [dbo].[gold_district_daily_analytics]
-                    UNION ALL
-                    SELECT 
-                        CAST(last_updated AS DATE) as [date],
-                        AVG(temperature_c) as avg_temp,
-                        MAX(temperature_c) as max_temp,
-                        MIN(temperature_c) as min_temp
-                    FROM [dbo].[silver_weather_current]
-                    GROUP BY CAST(last_updated AS DATE)
-                ) t
-                WHERE (? IS NULL OR [date] >= ?)
-                  AND (? IS NULL OR [date] <= ?)
+                FROM ({daily_union}) t
+                {date_filter}
+                  AND (? IS NULL OR district = ?)
                 GROUP BY [date]
                 ORDER BY [date] DESC
             """
-            temp_trend_rows = await self._executor.execute_query(temp_trend_sql, agg_params)
-            temp_trend = [
-                {
-                    "date": _to_date_str(r["date"]),
-                    "avg_temp": _to_float(r["avg_temp"]),
-                    "max_temp": _to_float(r["max_temp"]),
-                    "min_temp": _to_float(r["min_temp"]),
-                }
-                for r in reversed(temp_trend_rows)
-            ]
 
-            # 4. Daily rainfall trend & Data Quality Analytics (No silent ISNULL conversions!)
-            # silver_weather_current holds actual measured rainfall (2026-11-10 to present)
-            # gold_district_daily_analytics holds historical unmeasured rainfall (NULL)
-            rain_trend_sql = """
+            # 4. Daily rainfall trend (no silent ISNULL conversions: NULL = unmeasured)
+            rain_trend_sql = f"""
                 SELECT TOP 30
                     [date],
                     SUM(rainfall_mm) as raw_rainfall,
                     COUNT(rainfall_mm) as measured_count,
                     COUNT(*) as total_readings,
                     MAX(rainfall_mm) as peak_single_reading
-                FROM (
-                    SELECT 
-                        CAST(last_updated AS DATE) as [date],
-                        district_name,
-                        SUM(precipitation_mm) as rainfall_mm
-                    FROM [dbo].[silver_weather_current]
-                    GROUP BY CAST(last_updated AS DATE), district_name
-                    UNION ALL
-                    SELECT 
-                        weather_date as [date],
-                        district_name,
-                        precipitation_sum as rainfall_mm
-                    FROM [dbo].[gold_district_daily_analytics]
-                ) r
-                WHERE (? IS NULL OR [date] >= ?)
-                  AND (? IS NULL OR [date] <= ?)
+                FROM ({daily_union}) r
+                {date_filter}
+                  AND (? IS NULL OR district = ?)
                 GROUP BY [date]
                 ORDER BY [date] DESC
             """
-            rain_trend_rows = await self._executor.execute_query(rain_trend_sql, agg_params)
 
-            rain_trend = []
-            total_measured_days = 0
-            total_missing_days = 0
-            total_measured_rainfall = 0.0
-            measured_zero_days = 0
-            positive_rainfall_days = 0
+            # 5. District-wise comparison (all 38 districts)
+            dist_comp_sql = f"""
+                SELECT
+                    district,
+                    ROUND(AVG(avg_temp), 1) as avg_temp,
+                    ROUND(MAX(max_temp), 1) as max_temp,
+                    ROUND(MIN(min_temp), 1) as min_temp,
+                    SUM(rainfall_mm) as total_rainfall,
+                    ROUND(AVG(avg_humidity), 1) as avg_humidity
+                FROM ({daily_union}) d
+                {date_filter}
+                GROUP BY district
+                ORDER BY district ASC
+            """
 
-            for r in reversed(rain_trend_rows):
-                m_count = int(r.get("measured_count") or 0)
-                raw_val = r.get("raw_rainfall")
+            # Run all independent queries concurrently on pooled connections.
+            agg_rows, cw_rows, temp_trend_rows, rain_trend_rows, dist_rows = await asyncio.gather(
+                self._executor.execute_query(agg_sql, filter_params),
+                self._executor.execute_query(cw_sql),
+                self._executor.execute_query(temp_trend_sql, filter_params),
+                self._executor.execute_query(rain_trend_sql, filter_params),
+                self._executor.execute_query(dist_comp_sql, comp_params),
+            )
+            agg = agg_rows[0] if agg_rows else {}
+            latest_obs = max(
+                (str(r["last_updated"]) for r in cw_rows if r.get("last_updated") is not None),
+                default=None,
+            )
 
-                if m_count > 0 and raw_val is not None:
-                    val = round(float(raw_val), 2)
-                    total_measured_days += 1
+            # Check if single-day filter with intra-day 3-hour data in silver table
+            is_single_day = (start_date is not None and end_date is not None and start_date == end_date)
+            intraday_rows = []
+            if is_single_day:
+                target_date_str = _to_date_str(start_date)
+                intraday_sql = """
+                    SELECT 
+                        SUBSTRING(last_updated, 12, 5) AS time_slot,
+                        ROUND(AVG(temperature_c), 1) AS avg_temp,
+                        ROUND(MAX(temperature_c), 1) AS max_temp,
+                        ROUND(MIN(temperature_c), 1) AS min_temp,
+                        ROUND(SUM(precipitation_mm), 2) AS rainfall_mm
+                    FROM [dbo].[silver_weather_current]
+                    WHERE last_updated LIKE ?
+                      AND (? IS NULL OR district_name = ?)
+                    GROUP BY SUBSTRING(last_updated, 12, 5)
+                    ORDER BY time_slot ASC
+                """
+                intraday_rows = await self._executor.execute_query(
+                    intraday_sql, (f"{target_date_str}%", fabric_district, fabric_district)
+                )
+
+            if is_single_day and intraday_rows:
+                target_date_str = _to_date_str(start_date)
+                temp_trend = [
+                    {
+                        "date": f"{target_date_str} {r['time_slot']}",
+                        "avg_temp": _to_float(r["avg_temp"]),
+                        "max_temp": _to_float(r["max_temp"]),
+                        "min_temp": _to_float(r["min_temp"]),
+                    }
+                    for r in intraday_rows
+                ]
+                rain_trend = []
+                total_measured_days = len(intraday_rows)
+                total_missing_days = 0
+                total_measured_rainfall = 0.0
+                measured_zero_days = 0
+                positive_rainfall_days = 0
+
+                for r in intraday_rows:
+                    val = _to_float(r.get("rainfall_mm"), 0.0) or 0.0
                     total_measured_rainfall += val
                     if val > 0:
                         positive_rainfall_days += 1
@@ -294,21 +384,62 @@ class WeatherService:
                         status = "measured_zero"
                         category = "Dry"
                     rain_trend.append({
-                        "date": _to_date_str(r["date"]),
+                        "date": f"{target_date_str} {r['time_slot']}",
                         "rainfall_mm": val,
                         "category": category,
                         "status": status,
                         "is_rainy_day": val >= 2.5,
                     })
-                else:
-                    total_missing_days += 1
-                    rain_trend.append({
+            else:
+                temp_trend = [
+                    {
                         "date": _to_date_str(r["date"]),
-                        "rainfall_mm": None,  # Explicit NULL! Never 0.0
-                        "category": "Unmeasured",
-                        "status": "missing",
-                        "is_rainy_day": None,
-                    })
+                        "avg_temp": _to_float(r["avg_temp"]),
+                        "max_temp": _to_float(r["max_temp"]),
+                        "min_temp": _to_float(r["min_temp"]),
+                    }
+                    for r in reversed(temp_trend_rows)
+                ]
+
+                rain_trend = []
+                total_measured_days = 0
+                total_missing_days = 0
+                total_measured_rainfall = 0.0
+                measured_zero_days = 0
+                positive_rainfall_days = 0
+
+                for r in reversed(rain_trend_rows):
+                    m_count = int(r.get("measured_count") or 0)
+                    raw_val = r.get("raw_rainfall")
+
+                    if m_count > 0 and raw_val is not None:
+                        val = round(float(raw_val), 2)
+                        total_measured_days += 1
+                        total_measured_rainfall += val
+                        if val > 0:
+                            positive_rainfall_days += 1
+                            status = "measured_positive"
+                            category = "Heavy" if val >= 64.5 else "Moderate" if val >= 15.6 else "Light"
+                        else:
+                            measured_zero_days += 1
+                            status = "measured_zero"
+                            category = "Dry"
+                        rain_trend.append({
+                            "date": _to_date_str(r["date"]),
+                            "rainfall_mm": val,
+                            "category": category,
+                            "status": status,
+                            "is_rainy_day": val >= 2.5,
+                        })
+                    else:
+                        total_missing_days += 1
+                        rain_trend.append({
+                            "date": _to_date_str(r["date"]),
+                            "rainfall_mm": None,  # Explicit NULL! Never 0.0
+                            "category": "Unmeasured",
+                            "status": "missing",
+                            "is_rainy_day": None,
+                        })
 
             total_days = total_measured_days + total_missing_days
             completeness_pct = round((total_measured_days / total_days * 100.0), 1) if total_days > 0 else 0.0
@@ -326,26 +457,165 @@ class WeatherService:
 
             final_total_rainfall = round(total_measured_rainfall, 1) if total_measured_days > 0 else None
 
-            # 5. District-wise comparison (all 38 districts)
-            dist_comp_sql = """
-                SELECT 
-                    d.district_name as district,
-                    ROUND(AVG(d.temperature_2m_mean), 1) as avg_temp,
-                    ROUND(MAX(d.temperature_2m_max), 1) as max_temp,
-                    ROUND(MIN(d.temperature_2m_min), 1) as min_temp,
-                    SUM(d.precipitation_sum) as total_rainfall,
-                    ROUND(AVG(d.relative_humidity_2m_mean), 1) as avg_humidity
-                FROM [dbo].[gold_district_daily_analytics] d
-                WHERE (? IS NULL OR d.weather_date >= ?)
-                  AND (? IS NULL OR d.weather_date <= ?)
-                GROUP BY d.district_name
-                ORDER BY d.district_name ASC
-            """
-            dist_rows = await self._executor.execute_query(dist_comp_sql, agg_params)
+            today_ist = get_ist_today()
+            is_today = bool(start_date and end_date and start_date == today_ist and end_date == today_ist)
+            is_realtime_default = (start_date is None and end_date is None) or is_today
+            is_single_day = bool(start_date and end_date and start_date == end_date)
 
-            # Merge with current weather for live condition and real-time precipitation
-            cw_sql = "SELECT district_name, temperature_c, condition_text, wind_kph, precipitation_mm FROM [dbo].[gold_current_weather_latest]"
-            cw_map = {r["district_name"]: r for r in await self._executor.execute_query(cw_sql)}
+            cw_map = {r["district_name"]: r for r in cw_rows}
+
+            # 1. Build latest_records and observation timestamp according to date filter
+            if is_realtime_default:
+                latest_records = [
+                    {
+                        "district": r["district_name"],
+                        "condition": r.get("condition_text") or "Clear",
+                        "temperature": _to_float(r.get("temperature_c")),
+                        "feels_like": _to_float(r.get("feels_like_c"), _to_float(r.get("temperature_c"))),
+                        "humidity": _to_float(r.get("humidity")),
+                        "wind_speed": _to_float(r.get("wind_kph")),
+                        "wind_direction": r.get("wind_direction") or "NE",
+                        "pressure": _to_float(r.get("pressure_mb"), 1012.0),
+                        "precipitation_mm": _to_float(r.get("precipitation_mm"), 0.0),
+                        "uv_index": _to_float(r.get("uv_index")),
+                        "cloud_cover": _to_float(r.get("cloud_cover")),
+                        "visibility_km": _to_float(r.get("visibility_km")),
+                        "last_updated": str(r.get("last_updated") or ""),
+                    }
+                    for r in cw_rows
+                ]
+            elif is_single_day and start_date and start_date < get_ist_today():
+                target_date_str = _to_date_str(start_date)
+                past_single_sql = """
+                    WITH Ranked AS (
+                        SELECT 
+                            district_name,
+                            condition_text,
+                            temperature_c,
+                            feels_like_c,
+                            humidity,
+                            wind_kph,
+                            wind_direction,
+                            pressure_mb,
+                            precipitation_mm,
+                            uv_index,
+                            cloud_cover,
+                            visibility_km,
+                            last_updated,
+                            ROW_NUMBER() OVER (PARTITION BY district_name ORDER BY last_updated DESC) as rn
+                        FROM [dbo].[silver_weather_current]
+                        WHERE last_updated LIKE ?
+                    )
+                    SELECT * FROM Ranked WHERE rn = 1 ORDER BY district_name ASC
+                """
+                past_rows = await self._executor.execute_query(past_single_sql, (f"{target_date_str}%",))
+                if past_rows:
+                    latest_records = [
+                        {
+                            "district": r["district_name"],
+                            "condition": r.get("condition_text") or "Clear",
+                            "temperature": _to_float(r.get("temperature_c")),
+                            "feels_like": _to_float(r.get("feels_like_c"), _to_float(r.get("temperature_c"))),
+                            "humidity": _to_float(r.get("humidity")),
+                            "wind_speed": _to_float(r.get("wind_kph")),
+                            "wind_direction": r.get("wind_direction") or "NE",
+                            "pressure": _to_float(r.get("pressure_mb"), 1012.0),
+                            "precipitation_mm": _to_float(r.get("precipitation_mm"), 0.0),
+                            "uv_index": _to_float(r.get("uv_index")),
+                            "cloud_cover": _to_float(r.get("cloud_cover")),
+                            "visibility_km": _to_float(r.get("visibility_km")),
+                            "last_updated": str(r.get("last_updated") or ""),
+                        }
+                        for r in past_rows
+                    ]
+                    latest_obs = max(
+                        (str(r["last_updated"]) for r in past_rows if r.get("last_updated") is not None),
+                        default=str(start_date),
+                    )
+                else:
+                    latest_records = [
+                        {
+                            "district": r["district"],
+                            "condition": "Rainy" if (r.get("total_rainfall") or 0) >= 15.6 else "Partly Cloudy" if (r.get("total_rainfall") or 0) > 0 else "Sunny",
+                            "temperature": _to_float(r.get("avg_temp")),
+                            "feels_like": _to_float(r.get("max_temp"), _to_float(r.get("avg_temp"))),
+                            "humidity": _to_float(r.get("avg_humidity")),
+                            "wind_speed": 10.0,
+                            "wind_direction": "NE",
+                            "pressure": 1014.0,
+                            "precipitation_mm": _to_float(r.get("total_rainfall"), 0.0),
+                            "uv_index": None,
+                            "cloud_cover": None,
+                            "visibility_km": None,
+                            "last_updated": str(start_date),
+                        }
+                        for r in dist_rows
+                    ]
+                    latest_obs = str(start_date)
+            else:
+                # Multi-day date range or all historical
+                range_label = f"{_to_date_str(start_date)} .. {_to_date_str(end_date)}" if start_date and end_date else "All Records"
+                latest_records = [
+                    {
+                        "district": r["district"],
+                        "condition": "Rainy" if (r.get("total_rainfall") or 0) >= 15.6 else "Partly Cloudy" if (r.get("total_rainfall") or 0) > 0 else "Sunny",
+                        "temperature": _to_float(r.get("avg_temp")),
+                        "feels_like": _to_float(r.get("max_temp"), _to_float(r.get("avg_temp"))),
+                        "humidity": _to_float(r.get("avg_humidity")),
+                        "wind_speed": 12.0,
+                        "wind_direction": "NE",
+                        "pressure": 1013.0,
+                        "precipitation_mm": _to_float(r.get("total_rainfall"), 0.0),
+                        "uv_index": None,
+                        "cloud_cover": None,
+                        "visibility_km": None,
+                        "last_updated": range_label,
+                        "max_temp": _to_float(r.get("max_temp")),
+                        "min_temp": _to_float(r.get("min_temp")),
+                    }
+                    for r in dist_rows
+                ]
+                latest_obs = range_label
+
+            valid_temps = [r["temperature"] for r in latest_records if r.get("temperature") is not None]
+            valid_humidities = [r["humidity"] for r in latest_records if r.get("humidity") is not None]
+            valid_rain = [r["precipitation_mm"] for r in latest_records if r.get("precipitation_mm") is not None]
+
+            # In multi-day ranges, use max_temp for hottest and min_temp for coolest if available
+            is_multi_day = bool(start_date and end_date and start_date != end_date)
+            if is_multi_day and dist_rows:
+                hottest_r = max(dist_rows, key=lambda x: x.get("max_temp") if x.get("max_temp") is not None else -999)
+                coolest_r = min(dist_rows, key=lambda x: x.get("min_temp") if x.get("min_temp") is not None else 999)
+                wettest_r = max(dist_rows, key=lambda x: x.get("total_rainfall") if x.get("total_rainfall") is not None else -1)
+                humid_r = max(dist_rows, key=lambda x: x.get("avg_humidity") if x.get("avg_humidity") is not None else -1)
+
+                latest_hottest = {"district": hottest_r["district"], "temperature": _to_float(hottest_r.get("max_temp"))}
+                latest_coolest = {"district": coolest_r["district"], "temperature": _to_float(coolest_r.get("min_temp"))}
+                latest_wettest = {"district": wettest_r["district"], "precipitation_mm": _to_float(wettest_r.get("total_rainfall"))}
+                latest_humid = {"district": humid_r["district"], "humidity": _to_float(humid_r.get("avg_humidity"))}
+            else:
+                latest_hottest = max(latest_records, key=lambda x: x["temperature"] if x.get("temperature") is not None else -999) if latest_records else None
+                latest_coolest = min(latest_records, key=lambda x: x["temperature"] if x.get("temperature") is not None else 999) if latest_records else None
+                latest_wettest = max(latest_records, key=lambda x: x["precipitation_mm"] if x.get("precipitation_mm") is not None else -1) if latest_records else None
+                latest_humid = max(latest_records, key=lambda x: x["humidity"] if x.get("humidity") is not None else -1) if latest_records else None
+
+            latest_summary = {
+                "districts_reporting": len(latest_records),
+                "avg_temperature": round(sum(valid_temps) / len(valid_temps), 1) if valid_temps else None,
+                "max_temperature": latest_hottest["temperature"] if latest_hottest else None,
+                "min_temperature": latest_coolest["temperature"] if latest_coolest else None,
+                "avg_humidity": round(sum(valid_humidities) / len(valid_humidities), 1) if valid_humidities else None,
+                "total_rainfall": round(sum(valid_rain), 2) if valid_rain else 0.0,
+                "latest_observation": latest_obs,
+                "hottest_district": latest_hottest["district"] if latest_hottest else None,
+                "hottest_temperature": latest_hottest["temperature"] if latest_hottest else None,
+                "coolest_district": latest_coolest["district"] if latest_coolest else None,
+                "coolest_temperature": latest_coolest["temperature"] if latest_coolest else None,
+                "wettest_district": latest_wettest["district"] if latest_wettest and (latest_wettest.get("precipitation_mm") or 0) > 0 else None,
+                "wettest_rainfall": latest_wettest["precipitation_mm"] if latest_wettest and (latest_wettest.get("precipitation_mm") or 0) > 0 else None,
+                "humid_district": latest_humid["district"] if latest_humid else None,
+                "humid_percentage": latest_humid["humidity"] if latest_humid else None,
+            }
 
             district_comparison = []
             for r in dist_rows:
@@ -366,28 +636,55 @@ class WeatherService:
                     "current_temp": _to_float(cw.get("temperature_c")),
                     "current_condition": cw.get("condition_text"),
                     "wind_speed": _to_float(cw.get("wind_kph")),
+                    "last_updated": str(cw.get("last_updated") or ""),
                 })
+
+            if fabric_district:
+                final_avg_temp = _to_float(agg.get("avg_temperature"))
+                final_max_temp = _to_float(agg.get("max_temperature"))
+                final_min_temp = _to_float(agg.get("min_temperature"))
+                final_humidity = _to_float(agg.get("avg_humidity"))
+                final_rainfall = final_total_rainfall
+                dist_count = 1
+            else:
+                final_avg_temp = (latest_summary["avg_temperature"] if is_realtime_default and latest_summary["avg_temperature"] is not None else _to_float(agg.get("avg_temperature")))
+                final_max_temp = (latest_summary["max_temperature"] if is_realtime_default and latest_summary["max_temperature"] is not None else _to_float(agg.get("max_temperature")))
+                final_min_temp = (latest_summary["min_temperature"] if is_realtime_default and latest_summary["min_temperature"] is not None else _to_float(agg.get("min_temperature")))
+                final_rainfall = (latest_summary["total_rainfall"] if is_realtime_default and latest_summary["total_rainfall"] is not None else final_total_rainfall)
+                final_humidity = (latest_summary["avg_humidity"] if is_realtime_default and latest_summary["avg_humidity"] is not None else _to_float(agg.get("avg_humidity")))
+                dist_count = int(agg.get("districts_covered") or len(cw_rows) or 38)
 
             response_payload = {
                 "status": "success",
                 "rainfall_quality": rainfall_quality,
                 "data": {
-                    "districts_covered": int(agg.get("districts_covered") or 38),
-                    "avg_temperature": _to_float(agg.get("avg_temperature")),
-                    "max_temperature": _to_float(agg.get("max_temperature")),
-                    "min_temperature": _to_float(agg.get("min_temperature")),
-                    "total_rainfall": final_total_rainfall,
-                    "avg_humidity": _to_float(agg.get("avg_humidity")),
+                    "districts_covered": dist_count,
+                    "avg_temperature": final_avg_temp,
+                    "max_temperature": final_max_temp,
+                    "min_temperature": final_min_temp,
+                    "total_rainfall": final_rainfall,
+                    "avg_humidity": final_humidity,
                     "active_alerts": 0,
                     "latest_observation": latest_obs,
                     "rainfall_quality": rainfall_quality,
                     "temperature_trend": temp_trend,
                     "rainfall_trend": rain_trend,
                     "district_comparison": district_comparison,
+                    "latest_records": latest_records,
+                    "latest_summary": latest_summary,
+                    "is_realtime_default": is_realtime_default,
+                    "historical_aggregate": {
+                        "avg_temperature": _to_float(agg.get("avg_temperature")),
+                        "max_temperature": _to_float(agg.get("max_temperature")),
+                        "min_temperature": _to_float(agg.get("min_temperature")),
+                        "total_rainfall": final_total_rainfall,
+                        "avg_humidity": _to_float(agg.get("avg_humidity")),
+                    },
                 },
                 "filters": {
                     "start_date": _to_date_str(start_date),
                     "end_date": _to_date_str(end_date),
+                    "district": district,
                 },
                 "metadata": {
                     "source": "Microsoft Fabric Lakehouse (lh_tn_weather_intelligence)",
@@ -434,8 +731,9 @@ class WeatherService:
     ) -> Dict[str, Any]:
         """Get daily and monthly temperature data from Fabric Lakehouse."""
         validate_date_range(start_date, end_date)
-        log.info("fetch_fabric_temperature", start_date=str(start_date), end_date=str(end_date), district=district)
-        clean_dist = district.strip() if district else None
+        clean_dist = canonical_district_name(district)
+        fabric_dist = to_fabric_district_name(clean_dist) if clean_dist else None
+        log.info("fetch_fabric_temperature", start_date=str(start_date), end_date=str(end_date), district=clean_dist)
 
         cache_key = f"temp:{clean_dist}:{start_date}:{end_date}"
         cached = self._get_from_cache(cache_key, dataset="gold_district_daily_analytics")
@@ -444,43 +742,71 @@ class WeatherService:
         try:
 
             # 1. Fetch daily records combining gold historical + silver current
-            daily_sql = """
-                SELECT TOP 300
-                    [date],
-                    district,
-                    ROUND(AVG(avg_temp), 1) as avg_temp,
-                    ROUND(MAX(max_temp), 1) as max_temp,
-                    ROUND(MIN(min_temp), 1) as min_temp
-                FROM (
-                    SELECT 
-                        weather_date as [date],
-                        district_name as district,
-                        temperature_2m_mean as avg_temp,
-                        temperature_2m_max as max_temp,
-                        temperature_2m_min as min_temp
-                    FROM [dbo].[gold_district_daily_analytics]
-                    UNION ALL
-                    SELECT 
-                        CAST(last_updated AS DATE) as [date],
-                        district_name as district,
-                        AVG(temperature_c) as avg_temp,
-                        MAX(temperature_c) as max_temp,
-                        MIN(temperature_c) as min_temp
-                    FROM [dbo].[silver_weather_current]
-                    GROUP BY CAST(last_updated AS DATE), district_name
-                ) combined
-                WHERE (? IS NULL OR [date] >= ?)
-                  AND (? IS NULL OR [date] <= ?)
-                  AND (? IS NULL OR district = ? OR district LIKE ?)
-                GROUP BY [date], district
-                ORDER BY [date] DESC, district ASC
-            """
-            daily_params = (
-                start_date, start_date,
-                end_date, end_date,
-                clean_dist, clean_dist,
-                f"%{clean_dist}%" if clean_dist else None,
-            )
+            if clean_dist:
+                daily_sql = """
+                    SELECT TOP 300
+                        [date],
+                        district,
+                        ROUND(AVG(avg_temp), 1) as avg_temp,
+                        ROUND(MAX(max_temp), 1) as max_temp,
+                        ROUND(MIN(min_temp), 1) as min_temp
+                    FROM (
+                        SELECT 
+                            weather_date as [date],
+                            district_name as district,
+                            temperature_2m_mean as avg_temp,
+                            temperature_2m_max as max_temp,
+                            temperature_2m_min as min_temp
+                        FROM [dbo].[gold_district_daily_analytics]
+                        UNION ALL
+                        SELECT 
+                            CAST(last_updated AS DATE) as [date],
+                            district_name as district,
+                            AVG(temperature_c) as avg_temp,
+                            MAX(temperature_c) as max_temp,
+                            MIN(temperature_c) as min_temp
+                        FROM [dbo].[silver_weather_current]
+                        GROUP BY CAST(last_updated AS DATE), district_name
+                    ) combined
+                    WHERE (? IS NULL OR [date] >= ?)
+                      AND (? IS NULL OR [date] <= ?)
+                      AND (LOWER(LTRIM(RTRIM(district))) = LOWER(?) OR LOWER(LTRIM(RTRIM(district))) = LOWER(?))
+                    GROUP BY [date], district
+                    ORDER BY [date] DESC, district ASC
+                """
+                daily_params = (start_date, start_date, end_date, end_date, clean_dist, fabric_dist)
+            else:
+                daily_sql = """
+                    SELECT TOP 300
+                        [date],
+                        district,
+                        ROUND(AVG(avg_temp), 1) as avg_temp,
+                        ROUND(MAX(max_temp), 1) as max_temp,
+                        ROUND(MIN(min_temp), 1) as min_temp
+                    FROM (
+                        SELECT 
+                            weather_date as [date],
+                            district_name as district,
+                            temperature_2m_mean as avg_temp,
+                            temperature_2m_max as max_temp,
+                            temperature_2m_min as min_temp
+                        FROM [dbo].[gold_district_daily_analytics]
+                        UNION ALL
+                        SELECT 
+                            CAST(last_updated AS DATE) as [date],
+                            district_name as district,
+                            AVG(temperature_c) as avg_temp,
+                            MAX(temperature_c) as max_temp,
+                            MIN(temperature_c) as min_temp
+                        FROM [dbo].[silver_weather_current]
+                        GROUP BY CAST(last_updated AS DATE), district_name
+                    ) combined
+                    WHERE (? IS NULL OR [date] >= ?)
+                      AND (? IS NULL OR [date] <= ?)
+                    GROUP BY [date], district
+                    ORDER BY [date] DESC, district ASC
+                """
+                daily_params = (start_date, start_date, end_date, end_date)
             daily_rows = await self._executor.execute_query(daily_sql, daily_params)
 
             results = [
@@ -495,20 +821,36 @@ class WeatherService:
             ]
 
             # 2. Monthly summary from gold_district_monthly_analytics
-            monthly_sql = """
-                SELECT 
-                    district_name as district,
-                    year, month,
-                    month_start_date as [date],
-                    avg_temperature_c,
-                    min_temperature_c,
-                    max_temperature_c,
-                    observed_days
-                FROM [dbo].[gold_district_monthly_analytics]
-                WHERE (? IS NULL OR district_name = ? OR district_name LIKE ?)
-                ORDER BY month_start_date DESC, district_name ASC
-            """
-            m_params = (clean_dist, clean_dist, f"%{clean_dist}%" if clean_dist else None)
+            if clean_dist:
+                monthly_sql = """
+                    SELECT 
+                        district_name as district,
+                        year, month,
+                        month_start_date as [date],
+                        avg_temperature_c,
+                        min_temperature_c,
+                        max_temperature_c,
+                        observed_days
+                    FROM [dbo].[gold_district_monthly_analytics]
+                    WHERE LOWER(LTRIM(RTRIM(district_name))) = LOWER(?)
+                       OR LOWER(LTRIM(RTRIM(district_name))) = LOWER(?)
+                    ORDER BY month_start_date DESC, district_name ASC
+                """
+                m_params = (clean_dist, fabric_dist)
+            else:
+                monthly_sql = """
+                    SELECT 
+                        district_name as district,
+                        year, month,
+                        month_start_date as [date],
+                        avg_temperature_c,
+                        min_temperature_c,
+                        max_temperature_c,
+                        observed_days
+                    FROM [dbo].[gold_district_monthly_analytics]
+                    ORDER BY month_start_date DESC, district_name ASC
+                """
+                m_params = ()
             monthly_rows = await self._executor.execute_query(monthly_sql, m_params)
 
             monthly_summary = [
@@ -586,8 +928,9 @@ class WeatherService:
         Strictly preserves measured values vs explicit NULLs (no silent conversions!).
         """
         validate_date_range(start_date, end_date)
-        log.info("fetch_fabric_rainfall", start_date=str(start_date), end_date=str(end_date), district=district)
-        clean_dist = district.strip() if district else None
+        clean_dist = canonical_district_name(district)
+        fabric_dist = to_fabric_district_name(clean_dist) if clean_dist else None
+        log.info("fetch_fabric_rainfall", start_date=str(start_date), end_date=str(end_date), district=clean_dist)
 
         cache_key = f"rain:{clean_dist}:{start_date}:{end_date}"
         cached = self._get_from_cache(cache_key, dataset="gold_district_rainfall_analytics")
@@ -596,20 +939,36 @@ class WeatherService:
         try:
 
             # 1. Fetch monthly rainfall metrics (418 records)
-            monthly_sql = """
-                SELECT 
-                    district_name as district,
-                    year, month,
-                    month_start_date as [date],
-                    total_rainfall_mm as rainfall_mm,
-                    avg_daily_rainfall_mm,
-                    max_daily_rainfall_mm,
-                    rainy_days, observed_days
-                FROM [dbo].[gold_district_rainfall_analytics]
-                WHERE (? IS NULL OR district_name = ? OR district_name LIKE ?)
-                ORDER BY month_start_date DESC, district_name ASC
-            """
-            m_params = (clean_dist, clean_dist, f"%{clean_dist}%" if clean_dist else None)
+            if clean_dist:
+                monthly_sql = """
+                    SELECT 
+                        district_name as district,
+                        year, month,
+                        month_start_date as [date],
+                        total_rainfall_mm as rainfall_mm,
+                        avg_daily_rainfall_mm,
+                        max_daily_rainfall_mm,
+                        rainy_days, observed_days
+                    FROM [dbo].[gold_district_rainfall_analytics]
+                    WHERE LOWER(LTRIM(RTRIM(district_name))) = LOWER(?)
+                       OR LOWER(LTRIM(RTRIM(district_name))) = LOWER(?)
+                    ORDER BY month_start_date DESC, district_name ASC
+                """
+                m_params = (clean_dist, fabric_dist)
+            else:
+                monthly_sql = """
+                    SELECT 
+                        district_name as district,
+                        year, month,
+                        month_start_date as [date],
+                        total_rainfall_mm as rainfall_mm,
+                        avg_daily_rainfall_mm,
+                        max_daily_rainfall_mm,
+                        rainy_days, observed_days
+                    FROM [dbo].[gold_district_rainfall_analytics]
+                    ORDER BY month_start_date DESC, district_name ASC
+                """
+                m_params = ()
             monthly_rows = await self._executor.execute_query(monthly_sql, m_params)
 
             monthly_data = [
@@ -628,49 +987,90 @@ class WeatherService:
             ]
 
             # 2. Fetch daily rainfall observations (Union silver measured + gold historical unmeasured)
-            daily_sql = """
-                SELECT TOP 300
-                    [date],
-                    district,
-                    rainfall_mm,
-                    CASE 
-                        WHEN rainfall_mm IS NULL THEN 'Unmeasured'
-                        WHEN rainfall_mm >= 64.5 THEN 'Heavy'
-                        WHEN rainfall_mm >= 15.6 THEN 'Moderate'
-                        WHEN rainfall_mm > 0 THEN 'Light'
-                        ELSE 'Dry' 
-                    END as category,
-                    CASE 
-                        WHEN rainfall_mm IS NULL THEN 'missing'
-                        WHEN rainfall_mm > 0 THEN 'measured_positive'
-                        ELSE 'measured_zero'
-                    END as reporting_status,
-                    CASE WHEN rainfall_mm >= 2.5 THEN 1 ELSE 0 END as is_rainy_day
-                FROM (
-                    SELECT 
-                        CAST(last_updated AS DATE) as [date],
-                        district_name as district,
-                        ROUND(SUM(precipitation_mm), 2) as rainfall_mm
-                    FROM [dbo].[silver_weather_current]
-                    GROUP BY CAST(last_updated AS DATE), district_name
-                    UNION ALL
-                    SELECT 
-                        weather_date as [date],
-                        district_name as district,
-                        precipitation_sum as rainfall_mm
-                    FROM [dbo].[gold_district_daily_analytics]
-                ) r
-                WHERE (? IS NULL OR [date] >= ?)
-                  AND (? IS NULL OR [date] <= ?)
-                  AND (? IS NULL OR district = ? OR district LIKE ?)
-                ORDER BY [date] DESC, district ASC
-            """
-            d_params = (
-                start_date, start_date,
-                end_date, end_date,
-                clean_dist, clean_dist,
-                f"%{clean_dist}%" if clean_dist else None,
-            )
+            if clean_dist:
+                daily_sql = """
+                    SELECT TOP 300
+                        [date],
+                        district,
+                        rainfall_mm,
+                        CASE 
+                            WHEN rainfall_mm IS NULL THEN 'Unmeasured'
+                            WHEN rainfall_mm >= 64.5 THEN 'Heavy'
+                            WHEN rainfall_mm >= 15.6 THEN 'Moderate'
+                            WHEN rainfall_mm > 0 THEN 'Light'
+                            ELSE 'Dry' 
+                        END as category,
+                        CASE 
+                            WHEN rainfall_mm IS NULL THEN 'missing'
+                            WHEN rainfall_mm > 0 THEN 'measured_positive'
+                            ELSE 'measured_zero'
+                        END as reporting_status,
+                        CASE WHEN rainfall_mm >= 2.5 THEN 1 ELSE 0 END as is_rainy_day
+                    FROM (
+                        SELECT 
+                            CAST(last_updated AS DATE) as [date],
+                            district_name as district,
+                            ROUND(SUM(precipitation_mm), 2) as rainfall_mm
+                        FROM [dbo].[silver_weather_current]
+                        GROUP BY CAST(last_updated AS DATE), district_name
+                        UNION ALL
+                        SELECT 
+                            weather_date as [date],
+                            district_name as district,
+                            precipitation_sum as rainfall_mm
+                        FROM [dbo].[gold_district_daily_analytics]
+                    ) r
+                    WHERE (? IS NULL OR [date] >= ?)
+                      AND (? IS NULL OR [date] <= ?)
+                      AND (LOWER(LTRIM(RTRIM(district))) = LOWER(?) OR LOWER(LTRIM(RTRIM(district))) = LOWER(?))
+                    ORDER BY [date] DESC, district ASC
+                """
+                d_params = (
+                    start_date, start_date,
+                    end_date, end_date,
+                    clean_dist, fabric_dist,
+                )
+            else:
+                daily_sql = """
+                    SELECT TOP 300
+                        [date],
+                        district,
+                        rainfall_mm,
+                        CASE 
+                            WHEN rainfall_mm IS NULL THEN 'Unmeasured'
+                            WHEN rainfall_mm >= 64.5 THEN 'Heavy'
+                            WHEN rainfall_mm >= 15.6 THEN 'Moderate'
+                            WHEN rainfall_mm > 0 THEN 'Light'
+                            ELSE 'Dry' 
+                        END as category,
+                        CASE 
+                            WHEN rainfall_mm IS NULL THEN 'missing'
+                            WHEN rainfall_mm > 0 THEN 'measured_positive'
+                            ELSE 'measured_zero'
+                        END as reporting_status,
+                        CASE WHEN rainfall_mm >= 2.5 THEN 1 ELSE 0 END as is_rainy_day
+                    FROM (
+                        SELECT 
+                            CAST(last_updated AS DATE) as [date],
+                            district_name as district,
+                            ROUND(SUM(precipitation_mm), 2) as rainfall_mm
+                        FROM [dbo].[silver_weather_current]
+                        GROUP BY CAST(last_updated AS DATE), district_name
+                        UNION ALL
+                        SELECT 
+                            weather_date as [date],
+                            district_name as district,
+                            precipitation_sum as rainfall_mm
+                        FROM [dbo].[gold_district_daily_analytics]
+                    ) r
+                    WHERE (? IS NULL OR [date] >= ?)
+                      AND (? IS NULL OR [date] <= ?)
+                    ORDER BY [date] DESC, district ASC
+                """
+                d_params = (
+                    start_date, start_date,
+                    end_date, end_date,
+                )
             daily_rows = await self._executor.execute_query(daily_sql, d_params)
 
             daily_data = []
@@ -782,8 +1182,10 @@ class WeatherService:
     ) -> Dict[str, Any]:
         """Get district-level intelligence for all 38 districts or a selected district."""
         validate_date_range(start_date, end_date)
-        clean_dist = (district_name or district or "").strip() or None
-        log.info("fetch_fabric_districts", district=clean_dist, start_date=str(start_date), end_date=str(end_date))
+        clean_dist = canonical_district_name(district_name or district)
+        fabric_dist = to_fabric_district_name(clean_dist) if clean_dist else None
+        district_id = get_district_id(clean_dist) if clean_dist else None
+        log.info("fetch_fabric_districts", district=clean_dist, fabric_district=fabric_dist, start_date=str(start_date), end_date=str(end_date))
 
         cache_key = f"districts:{clean_dist}:{start_date}:{end_date}"
         cached = self._get_from_cache(cache_key, dataset="gold_district_daily_analytics")
@@ -792,51 +1194,96 @@ class WeatherService:
         try:
 
             # Fetch dim_district master + aggregated weather metrics
-            sql = """
-                SELECT 
-                    d.district_id,
-                    d.district_name as district,
-                    d.latitude,
-                    d.longitude,
-                    d.reference_location,
-                    ROUND(AVG(w.avg_temp), 1) as avg_temp,
-                    ROUND(MAX(w.max_temp), 1) as max_temp,
-                    ROUND(MIN(w.min_temp), 1) as min_temp,
-                    SUM(w.rainfall_mm) as total_rainfall,
-                    ROUND(AVG(w.avg_humidity), 1) as avg_humidity
-                FROM [dbo].[dim_district] d
-                LEFT JOIN (
+            if clean_dist:
+                sql = """
                     SELECT 
-                        district_name,
-                        weather_date as [date],
-                        temperature_2m_mean as avg_temp,
-                        temperature_2m_max as max_temp,
-                        temperature_2m_min as min_temp,
-                        precipitation_sum as rainfall_mm,
-                        relative_humidity_2m_mean as avg_humidity
-                    FROM [dbo].[gold_district_daily_analytics]
-                    UNION ALL
+                        d.district_id,
+                        d.district_name as district,
+                        d.latitude,
+                        d.longitude,
+                        d.reference_location,
+                        ROUND(AVG(w.avg_temp), 1) as avg_temp,
+                        ROUND(MAX(w.max_temp), 1) as max_temp,
+                        ROUND(MIN(w.min_temp), 1) as min_temp,
+                        SUM(w.rainfall_mm) as total_rainfall,
+                        ROUND(AVG(w.avg_humidity), 1) as avg_humidity
+                    FROM [dbo].[dim_district] d
+                    LEFT JOIN (
+                        SELECT 
+                            district_name,
+                            weather_date as [date],
+                            temperature_2m_mean as avg_temp,
+                            temperature_2m_max as max_temp,
+                            temperature_2m_min as min_temp,
+                            precipitation_sum as rainfall_mm,
+                            relative_humidity_2m_mean as avg_humidity
+                        FROM [dbo].[gold_district_daily_analytics]
+                        UNION ALL
+                        SELECT 
+                            district_name,
+                            CAST(last_updated AS DATE) as [date],
+                            AVG(temperature_c) as avg_temp,
+                            MAX(temperature_c) as max_temp,
+                            MIN(temperature_c) as min_temp,
+                            SUM(precipitation_mm) as rainfall_mm,
+                            AVG(humidity) as avg_humidity
+                        FROM [dbo].[silver_weather_current]
+                        GROUP BY district_name, CAST(last_updated AS DATE)
+                    ) w ON d.district_name = w.district_name
+                    WHERE (LOWER(LTRIM(RTRIM(d.district_name))) = LOWER(?)
+                           OR LOWER(LTRIM(RTRIM(d.district_name))) = LOWER(?)
+                           OR d.district_id = ?)
+                      AND (? IS NULL OR w.[date] >= ?)
+                      AND (? IS NULL OR w.[date] <= ?)
+                    GROUP BY d.district_id, d.district_name, d.latitude, d.longitude, d.reference_location
+                    ORDER BY d.district_name ASC
+                """
+                params = (
+                    clean_dist, fabric_dist, district_id,
+                    start_date, start_date, end_date, end_date
+                )
+            else:
+                sql = """
                     SELECT 
-                        district_name,
-                        CAST(last_updated AS DATE) as [date],
-                        AVG(temperature_c) as avg_temp,
-                        MAX(temperature_c) as max_temp,
-                        MIN(temperature_c) as min_temp,
-                        SUM(precipitation_mm) as rainfall_mm,
-                        AVG(humidity) as avg_humidity
-                    FROM [dbo].[silver_weather_current]
-                    GROUP BY district_name, CAST(last_updated AS DATE)
-                ) w ON d.district_name = w.district_name
-                WHERE (? IS NULL OR d.district_name = ? OR d.district_name LIKE ?)
-                  AND (? IS NULL OR w.[date] >= ?)
-                  AND (? IS NULL OR w.[date] <= ?)
-                GROUP BY d.district_id, d.district_name, d.latitude, d.longitude, d.reference_location
-                ORDER BY d.district_name ASC
-            """
-            params = (
-                clean_dist, clean_dist, f"%{clean_dist}%" if clean_dist else None,
-                start_date, start_date, end_date, end_date
-            )
+                        d.district_id,
+                        d.district_name as district,
+                        d.latitude,
+                        d.longitude,
+                        d.reference_location,
+                        ROUND(AVG(w.avg_temp), 1) as avg_temp,
+                        ROUND(MAX(w.max_temp), 1) as max_temp,
+                        ROUND(MIN(w.min_temp), 1) as min_temp,
+                        SUM(w.rainfall_mm) as total_rainfall,
+                        ROUND(AVG(w.avg_humidity), 1) as avg_humidity
+                    FROM [dbo].[dim_district] d
+                    LEFT JOIN (
+                        SELECT 
+                            district_name,
+                            weather_date as [date],
+                            temperature_2m_mean as avg_temp,
+                            temperature_2m_max as max_temp,
+                            temperature_2m_min as min_temp,
+                            precipitation_sum as rainfall_mm,
+                            relative_humidity_2m_mean as avg_humidity
+                        FROM [dbo].[gold_district_daily_analytics]
+                        UNION ALL
+                        SELECT 
+                            district_name,
+                            CAST(last_updated AS DATE) as [date],
+                            AVG(temperature_c) as avg_temp,
+                            MAX(temperature_c) as max_temp,
+                            MIN(temperature_c) as min_temp,
+                            SUM(precipitation_mm) as rainfall_mm,
+                            AVG(humidity) as avg_humidity
+                        FROM [dbo].[silver_weather_current]
+                        GROUP BY district_name, CAST(last_updated AS DATE)
+                    ) w ON d.district_name = w.district_name
+                    WHERE (? IS NULL OR w.[date] >= ?)
+                      AND (? IS NULL OR w.[date] <= ?)
+                    GROUP BY d.district_id, d.district_name, d.latitude, d.longitude, d.reference_location
+                    ORDER BY d.district_name ASC
+                """
+                params = (start_date, start_date, end_date, end_date)
             rows = await self._executor.execute_query(sql, params)
 
             # Merge with live current weather conditions
@@ -921,11 +1368,16 @@ class WeatherService:
         TODAY: Latest live snapshot from gold_current_weather_latest.
         YESTERDAY or other previous dates: Actual timestamped observations from silver_weather_current.
         """
+        # Check freshness to guarantee any newly arrived 3-hour Lakehouse batch is served immediately
+        await self.check_lakehouse_freshness()
+
         today_ist = get_ist_today()
         if date_param:
             validate_date_range(end_date=date_param)
 
-        clean_dist = district.strip() if district else None
+        clean_dist = canonical_district_name(district)
+        fabric_dist = to_fabric_district_name(clean_dist) if clean_dist else None
+        district_id = get_district_id(clean_dist) if clean_dist else None
         target_date = date_param or today_ist
         is_today = (target_date == today_ist)
 
@@ -935,82 +1387,154 @@ class WeatherService:
             return cached
         try:
 
-            log.info("fetch_fabric_current_weather", district=clean_dist, target_date=str(target_date), is_today=is_today)
+            log.info("fetch_fabric_current_weather", district=clean_dist, fabric_district=fabric_dist, target_date=str(target_date), is_today=is_today)
 
             if is_today:
                 # Latest snapshot for Today
-                sql = """
-                    SELECT 
-                        district_name as district,
-                        temperature_c as temperature,
-                        feels_like_c as feels_like,
-                        humidity,
-                        wind_kph as wind_speed,
-                        wind_direction,
-                        pressure_mb as pressure,
-                        condition_text as condition,
-                        precipitation_mm,
-                        uv_index,
-                        cloud_cover,
-                        visibility_km,
-                        last_updated
-                    FROM [dbo].[gold_current_weather_latest]
-                    WHERE (? IS NULL OR district_name = ? OR district_name LIKE ?)
-                    ORDER BY district_name ASC
-                """
-                params = (clean_dist, clean_dist, f"%{clean_dist}%" if clean_dist else None)
+                if clean_dist:
+                    sql = """
+                        SELECT 
+                            district_id,
+                            district_name as district,
+                            temperature_c as temperature,
+                            feels_like_c as feels_like,
+                            humidity,
+                            wind_kph as wind_speed,
+                            wind_direction,
+                            pressure_mb as pressure,
+                            condition_text as condition,
+                            precipitation_mm,
+                            uv_index,
+                            cloud_cover,
+                            visibility_km,
+                            last_updated
+                        FROM [dbo].[gold_current_weather_latest]
+                        WHERE LOWER(LTRIM(RTRIM(district_name))) = LOWER(?)
+                           OR LOWER(LTRIM(RTRIM(district_name))) = LOWER(?)
+                           OR district_id = ?
+                        ORDER BY district_name ASC
+                    """
+                    params = (clean_dist, fabric_dist, district_id)
+                else:
+                    sql = """
+                        SELECT 
+                            district_id,
+                            district_name as district,
+                            temperature_c as temperature,
+                            feels_like_c as feels_like,
+                            humidity,
+                            wind_kph as wind_speed,
+                            wind_direction,
+                            pressure_mb as pressure,
+                            condition_text as condition,
+                            precipitation_mm,
+                            uv_index,
+                            cloud_cover,
+                            visibility_km,
+                            last_updated
+                        FROM [dbo].[gold_current_weather_latest]
+                        ORDER BY district_name ASC
+                    """
+                    params = ()
                 rows = await self._executor.execute_query(sql, params)
                 source_tag = "Microsoft Fabric [dbo].[gold_current_weather_latest] (Live Ingestion)"
             else:
                 # Query silver_weather_current for timestamped historical telemetry
-                sql = """
-                    SELECT 
-                        district_name as district,
-                        ROUND(AVG(temperature_c), 1) as temperature,
-                        ROUND(AVG(feels_like_c), 1) as feels_like,
-                        ROUND(AVG(humidity), 0) as humidity,
-                        ROUND(AVG(wind_kph), 1) as wind_speed,
-                        MAX(wind_direction) as wind_direction,
-                        ROUND(AVG(pressure_mb), 0) as pressure,
-                        MAX(condition_text) as condition,
-                        ROUND(SUM(precipitation_mm), 2) as precipitation_mm,
-                        ROUND(AVG(uv_index), 1) as uv_index,
-                        ROUND(AVG(cloud_cover), 0) as cloud_cover,
-                        ROUND(AVG(visibility_km), 1) as visibility_km,
-                        MAX(last_updated) as last_updated
-                    FROM [dbo].[silver_weather_current]
-                    WHERE CAST(last_updated AS DATE) = ?
-                      AND (? IS NULL OR district_name = ? OR district_name LIKE ?)
-                    GROUP BY district_name
-                    ORDER BY district_name ASC
-                """
-                params = (target_date, clean_dist, clean_dist, f"%{clean_dist}%" if clean_dist else None)
+                if clean_dist:
+                    sql = """
+                        SELECT 
+                            district_name as district,
+                            ROUND(AVG(temperature_c), 1) as temperature,
+                            ROUND(AVG(feels_like_c), 1) as feels_like,
+                            ROUND(AVG(humidity), 0) as humidity,
+                            ROUND(AVG(wind_kph), 1) as wind_speed,
+                            MAX(wind_direction) as wind_direction,
+                            ROUND(AVG(pressure_mb), 0) as pressure,
+                            MAX(condition_text) as condition,
+                            ROUND(SUM(precipitation_mm), 2) as precipitation_mm,
+                            ROUND(AVG(uv_index), 1) as uv_index,
+                            ROUND(AVG(cloud_cover), 0) as cloud_cover,
+                            ROUND(AVG(visibility_km), 1) as visibility_km,
+                            MAX(last_updated) as last_updated
+                        FROM [dbo].[silver_weather_current]
+                        WHERE CAST(last_updated AS DATE) = ?
+                          AND (LOWER(LTRIM(RTRIM(district_name))) = LOWER(?)
+                               OR LOWER(LTRIM(RTRIM(district_name))) = LOWER(?))
+                        GROUP BY district_name
+                        ORDER BY district_name ASC
+                    """
+                    params = (target_date, clean_dist, fabric_dist)
+                else:
+                    sql = """
+                        SELECT 
+                            district_name as district,
+                            ROUND(AVG(temperature_c), 1) as temperature,
+                            ROUND(AVG(feels_like_c), 1) as feels_like,
+                            ROUND(AVG(humidity), 0) as humidity,
+                            ROUND(AVG(wind_kph), 1) as wind_speed,
+                            MAX(wind_direction) as wind_direction,
+                            ROUND(AVG(pressure_mb), 0) as pressure,
+                            MAX(condition_text) as condition,
+                            ROUND(SUM(precipitation_mm), 2) as precipitation_mm,
+                            ROUND(AVG(uv_index), 1) as uv_index,
+                            ROUND(AVG(cloud_cover), 0) as cloud_cover,
+                            ROUND(AVG(visibility_km), 1) as visibility_km,
+                            MAX(last_updated) as last_updated
+                        FROM [dbo].[silver_weather_current]
+                        WHERE CAST(last_updated AS DATE) = ?
+                        GROUP BY district_name
+                        ORDER BY district_name ASC
+                    """
+                    params = (target_date,)
                 rows = await self._executor.execute_query(sql, params)
                 source_tag = f"Microsoft Fabric [dbo].[silver_weather_current] (Historical Runs for {target_date})"
 
                 # If no silver telemetry exists for that historical date, check gold_district_daily_analytics
                 if not rows:
-                    gold_sql = """
-                        SELECT 
-                            district_name as district,
-                            temperature_2m_mean as temperature,
-                            temperature_2m_mean as feels_like,
-                            relative_humidity_2m_mean as humidity,
-                            wind_speed_10m_max as wind_speed,
-                            'N' as wind_direction,
-                            1012.0 as pressure,
-                            'Historical Reanalysis' as condition,
-                            precipitation_sum as precipitation_mm,
-                            NULL as uv_index,
-                            NULL as cloud_cover,
-                            NULL as visibility_km,
-                            CAST(weather_date AS VARCHAR) + ' 23:59' as last_updated
-                        FROM [dbo].[gold_district_daily_analytics]
-                        WHERE weather_date = ?
-                          AND (? IS NULL OR district_name = ? OR district_name LIKE ?)
-                        ORDER BY district_name ASC
-                    """
-                    rows = await self._executor.execute_query(gold_sql, (target_date, clean_dist, clean_dist, f"%{clean_dist}%" if clean_dist else None))
+                    if clean_dist:
+                        gold_sql = """
+                            SELECT 
+                                district_name as district,
+                                temperature_2m_mean as temperature,
+                                temperature_2m_mean as feels_like,
+                                relative_humidity_2m_mean as humidity,
+                                wind_speed_10m_max as wind_speed,
+                                'N' as wind_direction,
+                                1012.0 as pressure,
+                                'Historical Reanalysis' as condition,
+                                precipitation_sum as precipitation_mm,
+                                NULL as uv_index,
+                                NULL as cloud_cover,
+                                NULL as visibility_km,
+                                CAST(weather_date AS VARCHAR) + ' 23:59' as last_updated
+                            FROM [dbo].[gold_district_daily_analytics]
+                            WHERE weather_date = ?
+                              AND (LOWER(LTRIM(RTRIM(district_name))) = LOWER(?)
+                                   OR LOWER(LTRIM(RTRIM(district_name))) = LOWER(?))
+                            ORDER BY district_name ASC
+                        """
+                        rows = await self._executor.execute_query(gold_sql, (target_date, clean_dist, fabric_dist))
+                    else:
+                        gold_sql = """
+                            SELECT 
+                                district_name as district,
+                                temperature_2m_mean as temperature,
+                                temperature_2m_mean as feels_like,
+                                relative_humidity_2m_mean as humidity,
+                                wind_speed_10m_max as wind_speed,
+                                'N' as wind_direction,
+                                1012.0 as pressure,
+                                'Historical Reanalysis' as condition,
+                                precipitation_sum as precipitation_mm,
+                                NULL as uv_index,
+                                NULL as cloud_cover,
+                                NULL as visibility_km,
+                                CAST(weather_date AS VARCHAR) + ' 23:59' as last_updated
+                            FROM [dbo].[gold_district_daily_analytics]
+                            WHERE weather_date = ?
+                            ORDER BY district_name ASC
+                        """
+                        rows = await self._executor.execute_query(gold_sql, (target_date,))
                     source_tag = f"Microsoft Fabric [dbo].[gold_district_daily_analytics] ({target_date})"
 
             if not rows:
@@ -1103,8 +1627,10 @@ class WeatherService:
     ) -> Dict[str, Any]:
         """Get air quality metrics and pollutant classifications from gold_air_quality_latest."""
         validate_date_range(start_date, end_date)
-        log.info("fetch_fabric_air_quality", district=district)
-        clean_dist = district.strip() if district else None
+        clean_dist = canonical_district_name(district)
+        fabric_dist = to_fabric_district_name(clean_dist) if clean_dist else None
+        district_id = get_district_id(clean_dist) if clean_dist else None
+        log.info("fetch_fabric_air_quality", district=clean_dist, fabric_district=fabric_dist)
 
         cache_key = f"aq:{clean_dist}"
         cached = self._get_from_cache(cache_key, dataset="gold_air_quality_latest")
@@ -1112,27 +1638,50 @@ class WeatherService:
             return cached
         try:
 
-            sql = """
-                SELECT 
-                    district_name as district,
-                    us_epa_index as aqi,
-                    us_epa_category as category,
-                    aqi_pm2_5 as pm25,
-                    aqi_pm10 as pm10,
-                    aqi_co as co,
-                    aqi_no2 as no2,
-                    aqi_so2 as so2,
-                    aqi_o3 as o3,
-                    us_epa_index,
-                    us_epa_category,
-                    gb_defra_index,
-                    gb_defra_category,
-                    last_updated
-                FROM [dbo].[gold_air_quality_latest]
-                WHERE (? IS NULL OR district_name = ? OR district_name LIKE ?)
-                ORDER BY us_epa_index DESC, aqi_pm2_5 DESC
-            """
-            params = (clean_dist, clean_dist, f"%{clean_dist}%" if clean_dist else None)
+            if clean_dist:
+                sql = """
+                    SELECT 
+                        district_name as district,
+                        us_epa_index as aqi,
+                        us_epa_category as category,
+                        aqi_pm2_5 as pm25,
+                        aqi_pm10 as pm10,
+                        aqi_co as co,
+                        aqi_no2 as no2,
+                        aqi_so2 as so2,
+                        aqi_o3 as o3,
+                        us_epa_index,
+                        us_epa_category,
+                        gb_defra_index,
+                        gb_defra_category,
+                        last_updated
+                    FROM [dbo].[gold_air_quality_latest]
+                    WHERE LOWER(LTRIM(RTRIM(district_name))) = LOWER(?)
+                       OR LOWER(LTRIM(RTRIM(district_name))) = LOWER(?)
+                    ORDER BY us_epa_index DESC, aqi_pm2_5 DESC
+                """
+                params = (clean_dist, fabric_dist)
+            else:
+                sql = """
+                    SELECT 
+                        district_name as district,
+                        us_epa_index as aqi,
+                        us_epa_category as category,
+                        aqi_pm2_5 as pm25,
+                        aqi_pm10 as pm10,
+                        aqi_co as co,
+                        aqi_no2 as no2,
+                        aqi_so2 as so2,
+                        aqi_o3 as o3,
+                        us_epa_index,
+                        us_epa_category,
+                        gb_defra_index,
+                        gb_defra_category,
+                        last_updated
+                    FROM [dbo].[gold_air_quality_latest]
+                    ORDER BY us_epa_index DESC, aqi_pm2_5 DESC
+                """
+                params = ()
             rows = await self._executor.execute_query(sql, params)
 
             results = []
@@ -1212,7 +1761,7 @@ class WeatherService:
         validate_date_range(period_a_start, period_a_end)
         validate_date_range(period_b_start, period_b_end)
 
-        clean_dist = district.strip() if district else None
+        clean_dist = canonical_district_name(district)
 
         # Fetch overview aggregates for both periods
         res_a = await self.get_overview(start_date=period_a_start, end_date=period_a_end)
@@ -1298,7 +1847,7 @@ class WeatherService:
     ) -> Dict[str, Any]:
         """Get unified historical weather observations for analytics."""
         validate_date_range(start_date, end_date)
-        clean_dist = district.strip() if district else None
+        clean_dist = canonical_district_name(district)
 
         dataset = "gold_district_monthly_analytics"
         cache_key = f"historical:{clean_dist}:{start_date}:{end_date}"
@@ -1342,8 +1891,9 @@ class WeatherService:
             """
             params = []
             if clean_dist:
-                sql += " AND district = ?"
-                params.append(clean_dist)
+                fabric_dist = to_fabric_district_name(clean_dist)
+                sql += " AND (LOWER(LTRIM(RTRIM(district))) = LOWER(?) OR LOWER(LTRIM(RTRIM(district))) = LOWER(?))"
+                params.extend([clean_dist, fabric_dist])
             if start_date:
                 sql += " AND [date] >= ?"
                 params.append(start_date)

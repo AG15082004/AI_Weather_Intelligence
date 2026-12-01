@@ -21,14 +21,15 @@ weather_service = WeatherService()
 async def get_overview(
     start_date: Optional[date] = Query(None, description="Start date (YYYY-MM-DD)"),
     end_date: Optional[date] = Query(None, description="End date (YYYY-MM-DD)"),
+    district: Optional[str] = Query(None, description="Filter by district name"),
 ):
-    """Get state-wide weather overview for Tamil Nadu.
+    """Get state-wide or district-filtered weather overview for Tamil Nadu.
 
     Returns high-level weather metrics including temperature averages,
-    total rainfall, humidity, and active alerts across all districts.
+    total rainfall, humidity, and active alerts across all districts or for a specific district.
     """
-    log.info("overview_requested", start_date=str(start_date), end_date=str(end_date))
-    return await weather_service.get_overview(start_date=start_date, end_date=end_date)
+    log.info("overview_requested", start_date=str(start_date), end_date=str(end_date), district=district)
+    return await weather_service.get_overview(start_date=start_date, end_date=end_date, district=district)
 
 
 @router.get("/comparison")

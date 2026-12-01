@@ -2,19 +2,18 @@ import { useMemo, useState } from "react";
 import { Activity, AlertCircle, ShieldCheck, Wind } from "lucide-react";
 import { getAirQuality } from "@/api/endpoints";
 import { useApi } from "@/hooks/useApi";
-import { getSampleAirQuality } from "@/lib/sampleData";
 import { KPICard } from "@/components/common/KPICard";
 import { ChartCard } from "@/components/common/ChartCard";
 import { DataTable, type DataTableColumn } from "@/components/common/DataTable";
 import { DistrictFilter } from "@/components/common/DistrictFilter";
 import { DateRangeFilter } from "@/components/common/DateRangeFilter";
-import { LoadingSkeleton } from "@/components/common/LoadingSkeleton";
-import { ErrorState } from "@/components/common/ErrorState";
+import { AsyncSection } from "@/components/common/AsyncSection";
 import { EmptyState } from "@/components/common/EmptyState";
 import { FabricStatusBanner } from "@/components/common/FabricStatusBanner";
 import { ComparisonChart } from "@/components/charts/ComparisonChart";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
+import { isSameDistrict } from "@/lib/districts";
 import type { AirQuality as AirQualityType, DateRangeParams } from "@/types";
 
 function getAqiBadgeClass(category: string): string {
@@ -80,7 +79,6 @@ export function AirQuality() {
   const [district, setDistrict] = useState("all");
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
-  const [previewSample, setPreviewSample] = useState(false);
 
   const params: DateRangeParams = {
     district: district === "all" ? undefined : district,
@@ -94,12 +92,10 @@ export function AirQuality() {
   );
 
   const activeRows = useMemo(() => {
-    const list = previewSample
-      ? getSampleAirQuality()
-      : response?.data ?? [];
+    const list = response?.data ?? [];
     if (district === "all") return list;
-    return list.filter((row) => row.district === district);
-  }, [previewSample, response?.data, district]);
+    return list.filter((row) => isSameDistrict(row.district, district));
+  }, [response?.data, district]);
 
   const summary = useMemo(() => {
     if (activeRows.length === 0) {
@@ -119,20 +115,6 @@ export function AirQuality() {
     return { avgAqi, avgPm25, avgPm10, cleanCount };
   }, [activeRows]);
 
-  if (loading && !previewSample) {
-    return <LoadingSkeleton variant="page" count={4} />;
-  }
-
-  if (error && !previewSample) {
-    return (
-      <ErrorState
-        message={error}
-        onRetry={() => void refetch()}
-        onUseSample={() => setPreviewSample(true)}
-      />
-    );
-  }
-
   return (
     <div className="space-y-6">
       <div className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-4 shadow-2xs lg:flex-row lg:items-center lg:justify-between">
@@ -140,21 +122,30 @@ export function AirQuality() {
         <DateRangeFilter
           startDate={startDate}
           endDate={endDate}
-          onStartDateChange={setStartDate}
-          onEndDateChange={setEndDate}
+          onApply={(start, end) => {
+            setStartDate(start);
+            setEndDate(end);
+          }}
           onReset={() => {
             setStartDate("");
             setEndDate("");
+            setDistrict("all");
           }}
         />
       </div>
 
       <FabricStatusBanner
-        status={response?.status}
-        isPreviewMode={previewSample}
-        onTogglePreview={() => setPreviewSample((prev) => !prev)}
+        status={response?.data_status || response?.status}
+        isStale={response?.is_stale}
         onRefresh={() => void refetch()}
       />
+
+      <AsyncSection
+        loading={loading}
+        error={error}
+        hasData={Boolean(response)}
+        onRetry={() => void refetch()}
+      >
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <KPICard
@@ -190,10 +181,8 @@ export function AirQuality() {
       {activeRows.length === 0 ? (
         <EmptyState
           icon={Wind}
-          title="Air Quality Telemetry Pending"
-          message="AQI readings and pollutant breakdowns (PM2.5, PM10, CO, NO2, SO2, O3) will appear here once Fabric ingestion is active."
-          actionLabel="Preview Sample AQI Data"
-          onAction={() => setPreviewSample(true)}
+          title="No air quality data for this selection"
+          message="No air quality readings were found for the selected dates or district."
         />
       ) : (
         <>
@@ -278,6 +267,7 @@ export function AirQuality() {
           </ChartCard>
         </>
       )}
+      </AsyncSection>
     </div>
   );
 }

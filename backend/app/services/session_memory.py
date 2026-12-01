@@ -11,6 +11,7 @@ import uuid
 import structlog
 
 from app.schemas.ai import DateRangeSpecification, ExtractedIntent, IntentType, MetricType
+from app.utils.district_extractor import canonical_district_name
 
 log = structlog.get_logger()
 
@@ -33,12 +34,19 @@ class ConversationSession:
         extracted: ExtractedIntent,
         user_text: str,
         assistant_text: str,
+        resolved_district: Optional[str] = None,
+        resolved_districts: Optional[List[str]] = None,
     ) -> None:
         """Update session context with verified turn entities."""
-        if extracted.district:
-            self.last_district = extracted.district
-        if extracted.districts:
-            self.last_districts = extracted.districts
+        if resolved_district:
+            self.last_district = canonical_district_name(resolved_district) or resolved_district
+        elif extracted.district:
+            self.last_district = canonical_district_name(extracted.district) or extracted.district
+
+        if resolved_districts:
+            self.last_districts = [canonical_district_name(d) or d for d in resolved_districts]
+        elif extracted.districts:
+            self.last_districts = [canonical_district_name(d) or d for d in extracted.districts]
 
         if extracted.date_range and extracted.date_range.is_explicit:
             self.last_date_range = extracted.date_range
@@ -59,24 +67,33 @@ class ConversationSession:
 
     def resolve_follow_up(self, extracted: ExtractedIntent) -> ExtractedIntent:
         """Enrich an extracted intent with contextual entities from previous turns."""
+        q_lower = extracted.raw_query.lower()
+
+        # Follow-up comparative query: "Compare it with Chennai" or "Compare with Chennai"
+        if ("compare" in q_lower or "versus" in q_lower or "vs" in q_lower) and self.last_district:
+            if extracted.district and extracted.district != self.last_district:
+                extracted.districts = [self.last_district, extracted.district]
+                extracted.intent = "district_comparison"
+                extracted.comparison_type = "district"
+                extracted.aggregation = "comparison"
+
         # 1. District inheritance: If user didn't mention district, but previous turn had one
         if not extracted.district and self.last_district:
-            # Check if query is a follow-up ("what about it?", "how about the rain?", "did it rain?")
-            q_lower = extracted.raw_query.lower()
-            if any(w in q_lower for w in ["there", "it", "then", "also", "same", "temperature", "rain", "aqi", "humidity"]):
+            # Check if query is a follow-up ("what about it?", "what about its rainfall?", "how about rainfall in that district?", "did it rain there?")
+            if any(w in q_lower for w in ["there", "it", "its", "that district", "that place", "same district", "the district", "then", "also", "same", "temperature", "rain", "rainfall", "aqi", "humidity", "wind", "weather"]):
                 extracted.district = self.last_district
+                if extracted.intent in ("weather_ranking", "statewide_summary") and not any(w in q_lower for w in ["which district", "what district", "across tamil nadu", "statewide"]):
+                    extracted.intent = "current_weather" if (not extracted.date_range.is_explicit or extracted.date_range.preset == "today") else "historical_weather"
 
         # 2. Date inheritance: If user explicitly provided a new district (e.g. "What about Coimbatore?")
         # but didn't provide a date, inherit the previous turn's explicit date window!
         if extracted.district and (not extracted.date_range.is_explicit) and self.last_date_range:
-            q_lower = extracted.raw_query.lower()
             if any(w in q_lower for w in ["what about", "how about", "and in", "for "]):
                 extracted.date_range = self.last_date_range
 
         # 3. Metric inheritance: If user asks "What about Coimbatore?", retain metric (e.g. temperature)
         if extracted.metric == "general" and self.last_metric:
-            q_lower = extracted.raw_query.lower()
-            if any(w in q_lower for w in ["what about", "how about", "compare"]):
+            if any(w in q_lower for w in ["what about", "how about", "and in", "for "]):
                 extracted.metric = self.last_metric
 
         return extracted

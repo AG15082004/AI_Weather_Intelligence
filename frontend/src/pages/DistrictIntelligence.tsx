@@ -10,23 +10,17 @@ import {
 } from "lucide-react";
 import { getDistrictByName, getDistricts, getTemperature } from "@/api/endpoints";
 import { useApi } from "@/hooks/useApi";
-import { TAMIL_NADU_DISTRICTS } from "@/lib/districts";
-import {
-  getSampleDistrictWeather,
-  getSampleHumidityTrend,
-  getSampleTemperatureTrend,
-} from "@/lib/sampleData";
+import { TAMIL_NADU_DISTRICTS, canonicalDistrictName, isSameDistrict } from "@/lib/districts";
 import { KPICard } from "@/components/common/KPICard";
 import { ChartCard } from "@/components/common/ChartCard";
 import { DataTable, type DataTableColumn } from "@/components/common/DataTable";
 import { DistrictFilter } from "@/components/common/DistrictFilter";
 import { DateRangeFilter } from "@/components/filters/DateRangeFilter";
-import { LoadingSkeleton } from "@/components/common/LoadingSkeleton";
-import { ErrorState } from "@/components/common/ErrorState";
+import { AsyncSection } from "@/components/common/AsyncSection";
+import { EmptyState } from "@/components/common/EmptyState";
 import { FabricStatusBanner } from "@/components/common/FabricStatusBanner";
 import { ComparisonChart } from "@/components/charts/ComparisonChart";
 import { TemperatureChart } from "@/components/charts/TemperatureChart";
-import { HumidityChart } from "@/components/charts/HumidityChart";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
@@ -75,9 +69,8 @@ const DISTRICT_COLUMNS: DataTableColumn<DistrictWeather>[] = [
 export function DistrictIntelligence() {
   const [selectedDistrict, setSelectedDistrict] = useState<string>("Chennai");
   const [districtSearch, setDistrictSearch] = useState("");
-  const [previewSample, setPreviewSample] = useState(false);
-  const [startDate, setStartDate] = useState("2026-11-06");
-  const [endDate, setEndDate] = useState("2026-11-12");
+  const [startDate, setStartDate] = useState("");
+  const [endDate, setEndDate] = useState("");
 
   const dateParams = useMemo(
     () => ({ start_date: startDate, end_date: endDate }),
@@ -110,61 +103,64 @@ export function DistrictIntelligence() {
     refetch: refetchList,
   } = useApi(getDistricts, dateParams);
 
-  const { data: detailRes, refetch: refetchDetail } = useApi(fetchDistrictDetail);
-  const { data: tempRes, refetch: refetchTemp } = useApi(fetchDistrictTemp);
-
-  const sampleList = useMemo(() => getSampleDistrictWeather(), []);
+  const {
+    data: detailRes,
+    loading: detailLoading,
+    refetch: refetchDetail,
+  } = useApi(fetchDistrictDetail);
+  const {
+    data: tempRes,
+    loading: tempLoading,
+    refetch: refetchTemp,
+  } = useApi(fetchDistrictTemp);
 
   const allDistrictData = useMemo(() => {
-    if (previewSample) return sampleList;
     if (districtsRes?.data && districtsRes.data.length > 0) {
       return districtsRes.data;
     }
     return [];
-  }, [previewSample, sampleList, districtsRes]);
+  }, [districtsRes]);
 
   const selectedMetrics = useMemo(() => {
-    if (!previewSample && detailRes?.data && detailRes.data.length > 0) {
+    if (detailRes?.data && detailRes.data.length > 0) {
       return detailRes.data[0];
     }
     if (allDistrictData.length > 0) {
       return (
-        allDistrictData.find((d) => d.district === selectedDistrict) ?? null
+        allDistrictData.find((d) => isSameDistrict(d.district, selectedDistrict)) ?? null
       );
     }
     return null;
-  }, [previewSample, detailRes, allDistrictData, selectedDistrict]);
+  }, [detailRes, allDistrictData, selectedDistrict]);
 
   const filteredDistrictNames = useMemo(() => {
     const q = districtSearch.trim().toLowerCase();
     if (!q) return [...TAMIL_NADU_DISTRICTS];
-    return TAMIL_NADU_DISTRICTS.filter((d) => d.toLowerCase().includes(q));
+    return TAMIL_NADU_DISTRICTS.filter((d) => {
+      const dLower = d.toLowerCase();
+      const canon = canonicalDistrictName(d).toLowerCase();
+      return (
+        dLower.includes(q) ||
+        canon.includes(q) ||
+        (d === "Kancheepuram" && (q.includes("kanchi") || "kanchipuram".includes(q))) ||
+        (d === "Kanniyakumari" && (q.includes("kanya") || "kanyakumari".includes(q)))
+      );
+    });
   }, [districtSearch]);
 
   const comparisonSlice = useMemo(() => {
     if (allDistrictData.length === 0) return [];
     const others = allDistrictData
-      .filter((d) => d.district !== selectedDistrict)
+      .filter((d) => !isSameDistrict(d.district, selectedDistrict))
       .slice(0, 7);
     return selectedMetrics ? [selectedMetrics, ...others] : others;
   }, [allDistrictData, selectedDistrict, selectedMetrics]);
 
-  if (listLoading && !previewSample) {
-    return <LoadingSkeleton variant="page" count={5} />;
-  }
-
-  if (listError && !previewSample) {
-    return (
-      <ErrorState
-        message={listError}
-        onRetry={() => {
-          void refetchList();
-          void refetchDetail();
-        }}
-        onUseSample={() => setPreviewSample(true)}
-      />
-    );
-  }
+  const refetchAll = () => {
+    void refetchList();
+    void refetchDetail();
+    void refetchTemp();
+  };
 
   return (
     <div className="space-y-6">
@@ -205,28 +201,29 @@ export function DistrictIntelligence() {
         <DateRangeFilter
           startDate={startDate}
           endDate={endDate}
-          selectedDistrict={selectedDistrict}
           onApply={(start, end) => {
             setStartDate(start);
             setEndDate(end);
           }}
           onReset={() => {
-            setStartDate("2026-11-06");
-            setEndDate("2026-11-12");
+            setStartDate("");
+            setEndDate("");
           }}
         />
       </div>
 
       <FabricStatusBanner
-        status={districtsRes?.status}
-        isPreviewMode={previewSample}
-        onTogglePreview={() => setPreviewSample((prev) => !prev)}
-        onRefresh={() => {
-          void refetchList();
-          void refetchDetail();
-          void refetchTemp();
-        }}
+        status={districtsRes?.data_status || districtsRes?.status}
+        isStale={districtsRes?.is_stale}
+        onRefresh={refetchAll}
       />
+
+      <AsyncSection
+        loading={listLoading || detailLoading || tempLoading}
+        error={listError}
+        hasData={Boolean(districtsRes)}
+        onRetry={refetchAll}
+      >
 
       {/* Selected District KPIs */}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
@@ -307,8 +304,8 @@ export function DistrictIntelligence() {
         <CardContent className="pt-4">
           <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6">
             {filteredDistrictNames.map((name) => {
-              const info = allDistrictData.find((d) => d.district === name);
-              const isSelected = name === selectedDistrict;
+              const info = allDistrictData.find((d) => isSameDistrict(d.district, name));
+              const isSelected = isSameDistrict(name, selectedDistrict);
               return (
                 <button
                   key={name}
@@ -340,7 +337,11 @@ export function DistrictIntelligence() {
                   <div className="mt-1.5 flex w-full items-center justify-between text-[11px] text-slate-500">
                     <span>{info ? `${info.avg_temp.toFixed(1)}°C` : "—"}</span>
                     <span>
-                      {info ? `${info.total_rainfall.toFixed(0)}mm` : "Syncing"}
+                      {info
+                        ? info.total_rainfall != null
+                          ? `${info.total_rainfall.toFixed(0)}mm`
+                          : "0mm"
+                        : "—"}
                     </span>
                   </div>
                 </button>
@@ -356,32 +357,30 @@ export function DistrictIntelligence() {
           title={`${selectedDistrict} Temperature Profile`}
           subtitle="Observed max, average, and min temperature curve (°C)"
         >
-          <TemperatureChart
-            data={
-              previewSample
-                ? getSampleTemperatureTrend(selectedDistrict)
-                : (tempRes?.data && tempRes.data.length > 0)
-                  ? tempRes.data
-                  : getSampleTemperatureTrend(selectedDistrict)
-            }
-          />
+          {tempRes?.data && tempRes.data.length > 0 ? (
+            <TemperatureChart data={tempRes.data} />
+          ) : (
+            <EmptyState
+              title="No Temperature Observations"
+              message={`No temperature time-series records found for ${selectedDistrict} in the selected date range.`}
+            />
+          )}
         </ChartCard>
 
         <ChartCard
-          title="State Relative Humidity Profile"
-          subtitle="Seasonal humidity trajectory (%)"
+          title={`${selectedDistrict} vs Peer Districts`}
+          subtitle="Cross-district meteorological comparison across Tamil Nadu"
         >
-          <HumidityChart data={getSampleHumidityTrend()} height={300} />
+          {comparisonSlice.length > 0 ? (
+            <ComparisonChart data={comparisonSlice} height={300} />
+          ) : (
+            <EmptyState
+              title="No Comparison Records"
+              message="District meteorological benchmark data will populate once records are synced."
+            />
+          )}
         </ChartCard>
       </div>
-
-      <ChartCard
-        title={`${selectedDistrict} vs Peer Districts`}
-        subtitle="Cross-district weather comparison across Tamil Nadu"
-        filters={<Badge variant="secondary">Top Comparison Set</Badge>}
-      >
-        <ComparisonChart data={comparisonSlice} height={320} />
-      </ChartCard>
 
       <ChartCard
         title="All 38 Districts Weather Matrix"
@@ -394,6 +393,7 @@ export function DistrictIntelligence() {
           onRowClick={(row) => setSelectedDistrict(row.district)}
         />
       </ChartCard>
+      </AsyncSection>
     </div>
   );
 }

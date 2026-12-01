@@ -1,9 +1,10 @@
-"""AI router — natural-language weather intelligence powered by local Qwen3:4b and Fabric Lakehouse.
+"""AI router — natural-language weather intelligence powered by OpenAI GPT-6 Luna and Fabric Lakehouse.
 
 Provides conversational weather insights, entity-extracted analytics,
 period comparisons, and structured chart recommendations.
 """
 
+from datetime import date
 from typing import Any, Dict, Optional
 import structlog
 from fastapi import APIRouter, HTTPException, Request
@@ -12,6 +13,7 @@ from app.schemas.ai import AIChatRequest, AIChatResponse
 from app.services.ai_service import AIService
 from app.services.rate_limiter import ai_rate_limiter
 from app.services.session_memory import session_manager
+from app.utils.district_extractor import canonical_district_name
 from app.utils.security import sanitize_query
 
 router = APIRouter(prefix="/ai", tags=["ai"])
@@ -68,13 +70,40 @@ async def ai_query_endpoint(request: AIChatRequest, raw_request: Request):
         remaining_quota=remaining,
     )
 
+    # 3. Resolve filters & overrides
+    filters = request.filters or {}
+    district_override = request.district
+    if not district_override and filters.get("district") and str(filters.get("district")).lower() not in ("all", "all districts"):
+        district_override = str(filters.get("district"))
+    district_override = canonical_district_name(district_override)
+
+    districts_override = None
+    if isinstance(filters.get("districts"), list) and filters.get("districts"):
+        raw_list = [str(d) for d in filters.get("districts") if str(d).lower() not in ("all", "all districts")]
+        districts_override = [canonical_district_name(d) for d in raw_list if canonical_district_name(d)]
+
+    start_date_override = request.start_date
+    end_date_override = request.end_date
+    if not start_date_override and filters.get("start_date"):
+        try:
+            start_date_override = date.fromisoformat(str(filters["start_date"]))
+        except Exception:
+            pass
+    if not end_date_override and filters.get("end_date"):
+        try:
+            end_date_override = date.fromisoformat(str(filters["end_date"]))
+        except Exception:
+            pass
+
     res = await ai_service.generate_response(
         query=clean_prompt,
         context=request.context,
         conversation_id=request.conversation_id,
-        district_override=request.district,
-        start_date_override=request.start_date,
-        end_date_override=request.end_date,
+        district_override=district_override,
+        start_date_override=start_date_override,
+        end_date_override=end_date_override,
+        districts_override=districts_override,
+        filters=filters,
     )
     return res
 
@@ -88,20 +117,16 @@ async def clear_session_endpoint(conversation_id: str):
 
 @router.get("/health")
 async def ai_health_endpoint():
-    """Health check for AI engine, OpenAI GPT-6 Luna, Ollama service, and Fabric connectivity."""
+    """Health check for AI engine, OpenAI GPT-6 Luna, and Fabric connectivity."""
     active_provider, provider_reason = await ai_service.generator.resolve_ai_provider()
-    configured_provider = (ai_service.settings.ai_provider or "auto").strip().lower()
+    configured_provider = (ai_service.settings.ai_provider or "openai").strip().lower()
     openai_health = ai_service.openai_provider.get_health_status()
-    ollama_health = await ai_service.generator.check_ollama_health()
 
-    fallback_active = active_provider == "deterministic" and configured_provider in ("openai", "ollama")
+    fallback_active = active_provider == "deterministic" and configured_provider == "openai"
 
     if active_provider == "openai":
         model_name = ai_service.openai_provider.model
         provider_status = openai_health.get("status", "ready")
-    elif active_provider == "ollama":
-        model_name = ai_service.settings.ollama_model
-        provider_status = ollama_health.get("status", "online")
     else:
         model_name = "deterministic-rules"
         provider_status = "fallback_active" if fallback_active else "deterministic"
@@ -123,6 +148,5 @@ async def ai_health_endpoint():
         "token_usage": openai_health.get("token_usage", {}),
         "provider_reason": provider_reason,
         "openai": openai_health,
-        "ollama": ollama_health,
         "active_sessions": session_manager.active_sessions_count(),
     }

@@ -72,6 +72,11 @@ def validate_date_range(
     Raises:
         HTTPException(status_code=400): If any validation rule is violated.
     """
+    if isinstance(start_date, str):
+        start_date = date.fromisoformat(start_date)
+    if isinstance(end_date, str):
+        end_date = date.fromisoformat(end_date)
+
     today = get_ist_today()
 
     if start_date and end_date and start_date > end_date:

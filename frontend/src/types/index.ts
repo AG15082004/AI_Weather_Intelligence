@@ -87,6 +87,7 @@ export interface DistrictWeather {
   wind_speed?: number;
   current_temp?: number;
   current_condition?: string;
+  last_updated?: string;
   latitude?: number;
   longitude?: number;
   elevation_m?: number;
@@ -138,6 +139,32 @@ export interface WeatherOverview {
   humidity_trend?: HumidityData[];
   district_comparison: DistrictWeather[];
   rainfall_quality?: RainfallQualityMetadata;
+  latest_records?: CurrentWeather[];
+  latest_summary?: {
+    districts_reporting?: number;
+    avg_temperature: number | null;
+    max_temperature: number | null;
+    min_temperature: number | null;
+    avg_humidity: number | null;
+    total_rainfall: number | null;
+    latest_observation?: string;
+    hottest_district?: string | null;
+    hottest_temperature?: number | null;
+    coolest_district?: string | null;
+    coolest_temperature?: number | null;
+    wettest_district?: string | null;
+    wettest_rainfall?: number | null;
+    humid_district?: string | null;
+    humid_percentage?: number | null;
+  };
+  historical_aggregate?: {
+    avg_temperature: number | null;
+    max_temperature: number | null;
+    min_temperature: number | null;
+    total_rainfall: number | null;
+    avg_humidity: number | null;
+  };
+  is_realtime_default?: boolean;
 }
 
 export interface CurrentWeather {
@@ -204,6 +231,8 @@ export interface ChatMessage {
   observation_timestamp?: string | null;
   chart?: ChartSpec | null;
   follow_up_suggestions?: string[];
+  validation_passed?: boolean;
+  request_id?: string;
   isError?: boolean;
   retryQuery?: string;
 }
@@ -222,37 +251,10 @@ export interface ChatResponse {
   data_summary?: Record<string, unknown>;
   chart?: ChartSpec | null;
   follow_up_suggestions?: string[];
+  validation_passed?: boolean;
+  request_id?: string;
   isError?: boolean;
   retryQuery?: string;
-}
-
-export interface DashboardWidget {
-  type:
-    | "kpi"
-    | "stat_card"
-    | "chart"
-    | "line_chart"
-    | "bar_chart"
-    | "pie_chart"
-    | "table"
-    | "map"
-    | "heatmap"
-    | "gauge";
-  title: string;
-  metric?: string;
-  config: Record<string, unknown>;
-  data?: unknown;
-}
-
-export interface DashboardSpec {
-  id?: string;
-  title: string;
-  description: string;
-  districts?: string[];
-  widgets: DashboardWidget[];
-  generated?: boolean;
-  fallback?: boolean;
-  error?: string | null;
 }
 
 export interface DateRangeParams {

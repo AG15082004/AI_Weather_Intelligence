@@ -1,6 +1,6 @@
 # 🌦️ Tamil Nadu Weather Intelligence Platform
 
-A full-stack weather analytics and AI intelligence platform for all **38 districts** of Tamil Nadu, India. Built with React, FastAPI, Microsoft Fabric Lakehouse, and Ollama-powered AI — delivering real-time weather insights, historical analytics, air quality monitoring, and an AI-driven dashboard builder.
+A full-stack weather analytics and AI intelligence platform for all **38 districts** of Tamil Nadu, India. Built with React, FastAPI, Microsoft Fabric Lakehouse, and OpenAI GPT-6 Luna — delivering real-time weather insights, historical analytics, air quality monitoring, and conversational meteorological intelligence.
 
 ---
 
@@ -8,10 +8,10 @@ A full-stack weather analytics and AI intelligence platform for all **38 distric
 
 | Layer        | Technology                                       |
 | ------------ | ------------------------------------------------ |
-| **Frontend** | React 18 · Vite · TypeScript · Tailwind CSS · shadcn/ui · Recharts |
+| **Frontend** | React 19 · Vite · TypeScript · Tailwind CSS · shadcn/ui · Recharts |
 | **Backend**  | FastAPI · Python 3.10+ · Pydantic · structlog    |
 | **Data**     | Microsoft Fabric Lakehouse (`lh_tn_weather_intelligence`) · ODBC 18 |
-| **AI**       | Ollama · Qwen3:4b                                |
+| **AI**       | OpenAI · GPT-6 Luna                              |
 
 ---
 
@@ -25,19 +25,19 @@ A full-stack weather analytics and AI intelligence platform for all **38 distric
 │                   │                         │                   │
 └───────────────────┘                         └──────┬───────┬────┘
                                                      │       │
-                                              ODBC   │       │  HTTP
+                                              ODBC   │       │  HTTPS
                                                      ▼       ▼
-                                        ┌─────────────┐  ┌──────────┐
-                                        │   Microsoft  │  │  Ollama  │
-                                        │    Fabric    │  │ Qwen3:4b │
-                                        │  Lakehouse   │  │  :11434  │
-                                        └─────────────┘  └──────────┘
+                                        ┌─────────────┐  ┌──────────────┐
+                                        │  Microsoft  │  │    OpenAI    │
+                                        │   Fabric    │  │  GPT-6 Luna  │
+                                        │  Lakehouse  │  │ Responses API│
+                                        └─────────────┘  └──────────────┘
 ```
 
 - **Frontend (port 5173)** — Single-page React application providing interactive dashboards, charts, and an AI chat interface. Proxies `/api` requests to the backend.
 - **Backend (port 8000)** — FastAPI REST API handling data retrieval, analytics aggregation, and AI orchestration.
-- **Data Platform** — Microsoft Fabric Lakehouse (`lh_tn_weather_intelligence`) accessed via ODBC Driver 18 with interactive authentication.
-- **AI Engine** — Local Ollama instance running Qwen3:4b for natural-language weather queries and AI-driven dashboard generation.
+- **Data Platform** — Microsoft Fabric Lakehouse (`lh_tn_weather_intelligence`) accessed via ODBC Driver 18 with Entra ID authentication.
+- **AI Engine** — OpenAI GPT-6 Luna using the official Responses API for data-grounded natural-language weather queries across all 38 districts.
 
 ---
 
@@ -51,8 +51,8 @@ A full-stack weather analytics and AI intelligence platform for all **38 distric
 | 4   | **District Intelligence**  | Deep-dive analytics for each of the 38 districts                         |
 | 5   | **Current Weather**        | Live weather conditions — temperature, humidity, wind, pressure           |
 | 6   | **Air Quality Monitoring** | AQI, PM2.5, PM10 and pollutant-level dashboards                          |
-| 7   | **AI Weather Assistant**   | Chat-based natural-language weather queries powered by Qwen3:4b           |
-| 8   | **AI Dashboard Builder**   | Describe a dashboard in plain English — the AI builds it for you          |
+| 7   | **Historical Analytics**   | Multi-month climate trends and deep historical exploration                |
+| 8   | **AI Weather Assistant**   | Chat-based natural-language weather queries powered by GPT-6 Luna         |
 
 ---
 
@@ -63,7 +63,7 @@ A full-stack weather analytics and AI intelligence platform for all **38 distric
 | **Node.js**                       | 18 or later                                  |
 | **Python**                        | 3.10 or later                                |
 | **ODBC Driver 18 for SQL Server** | [Download](https://learn.microsoft.com/en-us/sql/connect/odbc/download-odbc-driver-for-sql-server) |
-| **Ollama**                        | With the `qwen3:4b` model pulled             |
+| **OpenAI API Key**                | Access to `gpt-6-luna` or compatible model   |
 | **Microsoft Fabric**              | Workspace access with a SQL analytics endpoint |
 
 ---
@@ -84,7 +84,7 @@ cd backend
 
 # Create your environment file
 cp .env.example .env
-# Edit .env and fill in your Fabric SQL endpoint and other settings
+# Edit .env and fill in your Fabric SQL endpoint and OpenAI API key
 
 # Install dependencies
 pip install -r requirements.txt
@@ -109,29 +109,29 @@ npm run dev
 
 The app will be available at **http://localhost:5173**.
 
-### 4. Ollama setup
+### Run everything with one command
+
+All local services are defined in [`services.yaml`](services.yaml). After the one-time setup above (backend `venv` created in `backend/venv` with requirements installed), run from the repository root:
 
 ```bash
-# Pull the model
-ollama pull qwen3:4b
-
-# Start the Ollama server (if not already running)
-ollama serve
+npm run setup   # first time only: installs root + frontend Node dependencies
+npm run dev     # starts backend (http://localhost:8000) and frontend (http://localhost:5173)
 ```
 
-Ollama will serve on **http://localhost:11434** by default.
+Logs from each service are prefixed (`[backend ]`, `[frontend]`). Press **Ctrl+C** to stop all services; if any one service crashes, the others are stopped too. To add or change a service, edit `services.yaml`.
 
-### 5. Microsoft Fabric configuration
+### 4. Configuration
 
 Set these variables in `backend/.env`:
 
 | Variable                  | Description                                       | Example                             |
 | ------------------------- | ------------------------------------------------- | ----------------------------------- |
-| `FABRIC_SQL_ENDPOINT`     | SQL analytics endpoint from your Fabric workspace | `xyz.datawarehouse.fabric.microsoft.com` |
+| `FABRIC_SERVER`           | SQL analytics endpoint from your Fabric workspace | `xyz.datawarehouse.fabric.microsoft.com` |
 | `FABRIC_DATABASE`         | Lakehouse database name                           | `lh_tn_weather_intelligence`        |
-| `FABRIC_AUTHENTICATION`   | Authentication method                             | `interactive`                       |
-| `OLLAMA_BASE_URL`         | Ollama server URL                                 | `http://localhost:11434`            |
-| `OLLAMA_MODEL`            | LLM model name                                    | `qwen3:4b`                         |
+| `FABRIC_AUTH_MODE`        | Authentication method                             | `azure_cli`                         |
+| `AI_PROVIDER`             | Centralized AI provider                           | `openai`                            |
+| `OPENAI_MODEL`            | OpenAI model identifier                           | `gpt-6-luna`                        |
+| `OPENAI_API_KEY`          | OpenAI API Key                                    | `sk-proj-...`                       |
 | `CORS_ORIGINS`            | Allowed CORS origins                              | `http://localhost:5173`             |
 | `LOG_LEVEL`               | Logging level                                     | `INFO`                              |
 | `CACHE_TTL_SECONDS`       | Cache time-to-live in seconds                     | `300`                               |
@@ -163,8 +163,6 @@ Once the backend is running, full interactive documentation is available at:
 | GET    | `/api/air-quality/{district}`       | AQI for a specific district              |
 | POST   | `/api/ai/chat`                       | AI weather assistant chat                |
 | POST   | `/api/ai/intent`                     | Detect user intent from query            |
-| POST   | `/api/dashboard-builder/generate`   | Generate an AI-built dashboard           |
-| GET    | `/api/dashboard-builder/`           | List saved dashboards                    |
 
 ---
 
@@ -191,7 +189,8 @@ TN_Weather_Api/
 │       │   ├── current_weather.py
 │       │   ├── air_quality.py
 │       │   ├── ai.py
-│       │   └── dashboard_builder.py
+│       │   ├── historical.py
+│       │   └── monitoring.py
 │       ├── services/
 │       │   ├── __init__.py
 │       │   ├── fabric_connection.py
@@ -199,20 +198,17 @@ TN_Weather_Api/
 │       │   ├── weather_service.py
 │       │   ├── analytics_service.py
 │       │   ├── ai_service.py
-│       │   └── dashboard_service.py
-│       ├── database/
-│       │   ├── __init__.py
-│       │   ├── connection.py       # ODBC connection pool
-│       │   └── query_executor.py   # Parameterized SQL execution
+│       │   ├── openai_provider.py
+│       │   └── metrics_service.py
 │       ├── schemas/
 │       │   ├── __init__.py
 │       │   ├── weather.py
 │       │   ├── analytics.py
-│       │   └── dashboard.py
+│       │   └── ai.py
 │       └── utils/
 │           ├── __init__.py
 │           ├── security.py         # Input sanitization
-│           └── cache.py            # TTL cache decorator
+│           └── date_extractor.py
 │
 └── frontend/
     ├── index.html
@@ -232,7 +228,7 @@ TN_Weather_Api/
         │   └── charts/
         │       ├── TemperatureChart.tsx
         │       ├── RainfallChart.tsx
-        │       └── AQIChart.tsx
+        │       └── ComparisonChart.tsx
         ├── pages/
         │   ├── WeatherOverview.tsx
         │   ├── TemperatureAnalytics.tsx
@@ -240,16 +236,15 @@ TN_Weather_Api/
         │   ├── DistrictIntelligence.tsx
         │   ├── CurrentWeather.tsx
         │   ├── AirQuality.tsx
-        │   ├── AIAssistant.tsx
-        │   └── DashboardBuilder.tsx
-        ├── services/
-        │   └── api.ts              # Axios API client
-        ├── hooks/
-        │   └── useWeatherData.ts
+        │   ├── HistoricalAnalytics.tsx
+        │   └── AIAssistant.tsx
+        ├── api/
+        │   └── endpoints.ts        # Axios API client
         ├── types/
-        │   └── weather.ts
+        │   └── index.ts
         └── lib/
-            └── utils.ts
+            ├── dateUtils.ts
+            └── districts.ts
 ```
 
 ---
